@@ -1,6 +1,7 @@
 # NL2SQL 模型配置与 LLM 适配改造方案
 
 > 状态：代码实施与离线验证已完成；§5.3 真实联调、生产启用及联合发布后的容器验收待完成。
+> 默认配置变更（2026-11-29）：`model` 段改为 `deepseek + deepseek-flash` 并显式 `thinking: {type: disabled}`，摘要与日期解析仍为 `dashscope_openai + qwen3.8-flash`。下文"主 Agent 默认沿用 Qwen"及 §2.2 示例中的主模型取值描述的是迁移时的默认值。
 
 `config.yaml` 登记提供商连接、模型及其默认参数。主 Agent、摘要和日期解析在各自的配置段用 `provider + llm_name` 选择聊天模型，按需用 `params` 覆盖模型默认值。旧链路五个节点迁移到同一配置结构，沿用已在用的 Qwen 模型和参数。Qwen embedding 继续由自己的配置选择。
 

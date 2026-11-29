@@ -131,11 +131,11 @@ class TestRetryModelConstruction:
 
         config = {
             "llm_providers": {
-                "dashscope_openai": {
+                "deepseek": {
                     "adapter": "openai_chat_completions",
                     "api_key": None,
                     "base_url": "https://example.invalid/v1",
-                    "models": {"qwen3.8-max": {}},
+                    "models": {"deepseek-flash": {}},
                 }
             }
         }
@@ -144,9 +144,7 @@ class TestRetryModelConstruction:
         with pytest.raises(ValueError) as exc_info:
             build_model(db_agent_config)
 
-        assert str(exc_info.value).startswith(
-            "model: llm_providers.dashscope_openai.api_key"
-        )
+        assert str(exc_info.value).startswith("model: llm_providers.deepseek.api_key")
         assert "model.params" not in str(exc_info.value)
 
     @pytest.mark.parametrize(
@@ -215,7 +213,7 @@ class TestRetryModelConstruction:
         with pytest.raises(DbAgentConfigError) as exc_info:
             build_model(cfg)
 
-        assert "llm_providers.dashscope_openai.models.qwen3.8-max.params.stream" in str(
+        assert "llm_providers.deepseek.models.deepseek-flash.params.stream" in str(
             exc_info.value
         )
         factory.assert_not_called()

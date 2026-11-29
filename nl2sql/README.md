@@ -183,6 +183,12 @@ llm_providers:
         params: {enable_thinking: false}
       qwen3.8-flash:
         params: {temperature: 0, max_tokens: 8192, enable_thinking: false}
+  deepseek:
+    adapter: openai_chat_completions
+    api_key: "sk-..."
+    base_url: https://api.deepseek.com
+    models:
+      deepseek-flash: {}
 
 # 向量数据库（二选一）
 vector_database:
@@ -225,9 +231,10 @@ langgraph_persistence:
 ```yaml
 # db_deepagent 各角色在自身业务段选择模型
 model:
-  provider: dashscope_openai
-  llm_name: qwen3.8-max
-  params: {temperature: 0}
+  provider: deepseek
+  llm_name: deepseek-flash
+  # deepseek-flash 不写 thinking 时默认开启思考，这里显式关闭
+  params: {temperature: 0, thinking: {type: disabled}}
   request_timeout_seconds: 120
 summarization:
   provider: dashscope_openai

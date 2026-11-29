@@ -2,6 +2,8 @@
 
 2026-10-15 起初始 profile 为 qwen3_8_max：qwen3.8-max 仅在 compatible-mode 服务，
 经 dashscope_openai provider 构造为 ChatOpenAI，匹配键 openai:qwen3.8-max（K5）。
+2026-11-29 起主模型为 deepseek-flash（thinking 关闭），经 deepseek provider 构造为
+ChatOpenAI，匹配键 openai:deepseek-flash。
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ from src.modules.db_deepagent.agent import (
 )
 from src.modules.db_deepagent.errors import HarnessProfileError
 
-RESOLVED_KEY = "openai:qwen3.8-max"
+RESOLVED_KEY = "openai:deepseek-flash"
 
 
 @pytest.fixture(scope="module")
@@ -43,7 +45,7 @@ def test_request_timeout_applied(model, db_agent_config):
 
 
 def test_harness_profile_exact_key_hit(model, db_agent_config):
-    """正确键命中：openai:qwen3.8-max 精确键注册后 general_purpose_subagent 关闭。"""
+    """正确键命中：openai:deepseek-flash 精确键注册后 general_purpose_subagent 关闭。"""
     key = register_and_verify_harness_profile(model, db_agent_config)
     assert key == RESOLVED_KEY
     # 幂等：重复注册同键不报错
@@ -62,7 +64,7 @@ def test_unregistered_model_has_no_gp_subagent():
     """对照实验：用未注册的模型标识，_harness_profile_for_model 未命中时
     general_purpose_subagent 为空——不能把未命中当作成功（P12）。
 
-    注：register_harness_profile 是进程级全局注册，openai:qwen3.8-max 已被同模块
+    注：register_harness_profile 是进程级全局注册，openai:deepseek-flash 已被同模块
     其他用例注册，因此这里必须用一个全新标识做对照。
     """
     from deepagents.profiles.harness.harness_profiles import _harness_profile_for_model

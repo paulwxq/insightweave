@@ -19,7 +19,7 @@ class _FakeLLM:
 def flash_cfg(db_agent_config: DbAgentConfig) -> DbAgentConfig:
     cfg = db_agent_config.model_copy(deep=True)
     assert cfg.summarization.llm_name == "qwen3.8-flash"
-    assert cfg.model.llm_name == "qwen3.8-max"
+    assert cfg.model.llm_name == "deepseek-flash"
     assert cfg.model.params
     return cfg
 

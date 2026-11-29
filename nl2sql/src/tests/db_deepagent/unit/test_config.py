@@ -76,9 +76,9 @@ def test_trim_tokens_to_summarize_positive_or_none(config_dict: dict):
 
 
 def test_summarization_independent_profile_loaded(db_agent_config: DbAgentConfig):
-    """doc 5.1 §3：主模型仍 qwen3.8-max；摘要独立 Flash profile + 120s 超时，阈值不变。"""
-    assert db_agent_config.model.provider == "dashscope_openai"
-    assert db_agent_config.model.llm_name == "qwen3.8-max"
+    """doc 5.1 §3：摘要独立 Flash profile + 120s 超时，阈值不变；主模型 2026-11-29 起为 deepseek-flash。"""
+    assert db_agent_config.model.provider == "deepseek"
+    assert db_agent_config.model.llm_name == "deepseek-flash"
     s = db_agent_config.summarization
     assert s.provider == "dashscope_openai"
     assert s.llm_name == "qwen3.8-flash"
@@ -166,9 +166,9 @@ def test_registry_unknown_param_fails_config_check_with_full_path(
     from src.services.config_loader import get_config
 
     global_config = copy.deepcopy(get_config())
-    global_config["llm_providers"]["dashscope_openai"]["models"]["qwen3.8-max"][
-        "params"
-    ]["temperautre"] = 0
+    global_config["llm_providers"]["deepseek"]["models"]["deepseek-flash"] = {
+        "params": {"temperautre": 0}
+    }
     monkeypatch.setattr("src.services.llm_factory.get_config", lambda: global_config)
 
     with pytest.raises(DbAgentConfigError) as exc_info:
@@ -176,7 +176,7 @@ def test_registry_unknown_param_fails_config_check_with_full_path(
 
     message = str(exc_info.value)
     assert message.startswith(
-        "model: llm_providers.dashscope_openai.models.qwen3.8-max.params.temperautre"
+        "model: llm_providers.deepseek.models.deepseek-flash.params.temperautre"
     )
     assert "model.params: params.temperautre" not in message
 
