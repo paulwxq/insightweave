@@ -128,6 +128,6 @@ env -u all_proxy -u ALL_PROXY .venv/bin/python -m pytest \
 
 ## 当前模型选择结构（Doc 23）
 
-生产角色已改为 `provider + llm_name + params`：主 Agent 默认 `dashscope_openai + qwen3.8-max`，摘要和日期解析默认 `dashscope_openai + qwen3.8-flash`。摘要 `params` 独立于主 Agent，日期解析继续使用 `response_format: {type: json_object}` 和 `max_retries: 2`。
+生产角色已改为 `provider + llm_name + params`：主 Agent 默认 `deepseek + deepseek-flash` 并显式 `thinking: {type: disabled}`（2026-11-29 起；此前为 `dashscope_openai + qwen3.8-max`，上文按 `qwen3.8-max` 记录的实测结果保留为历史证据），摘要和日期解析默认 `dashscope_openai + qwen3.8-flash`。摘要 `params` 独立于主 Agent，日期解析继续使用 `response_format: {type: json_object}` 和 `max_retries: 2`。
 
 模型默认值位于 `llm_providers.<provider>.models.<llm_name>.params`，业务 `params` 按键覆盖，嵌套对象整项替换；`0` 和 `false` 为显式值。切换摘要模型时须同时检查窗口、超时、思考与输出上限，不能把旧 Qwen 参数自动带给 GLM 或 Kimi。本文此前的 profile 配置和实施记录保留为历史证据。
