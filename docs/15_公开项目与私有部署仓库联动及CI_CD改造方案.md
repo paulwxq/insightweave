@@ -449,7 +449,7 @@ cd "$GITHUB_WORKSPACE/source"
 test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
 release_id="${SOURCE_SHA:0:12}-d${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 candidate_manifest="$PWD/deploy/candidate-${release_id}.json"
-MANIFEST_OUT="$candidate_manifest" bash deploy/scripts/ci.sh "$release_id"
+MANIFEST_OUT="$candidate_manifest" bash deploy/scripts/ci.sh "$release_id" --base-release "$base_release"   # doc 17：现场 current；为空或现场非 ready 时不发布
 # 私有入口再次核对公开 main HEAD 和来源 run 的最新 attempt 后，才执行下一步
 CANDIDATE_MANIFEST="$candidate_manifest" \
   bash deploy/scripts/deploy.sh release "$release_id"
@@ -586,13 +586,15 @@ release:
 
 该目录在 §10 步骤 3 完成旧任务核验后、进入步骤 4 前准备，从已有可信本地仓库建立并保留所需提交即可，不依赖源码已公开。不要把旧 Runner 的 `_work` 或新 Runner 最近一次 `source` 当作长期手动工具目录，也不在自动任务仍运行时切换它们。新版本上线后，下一次手动操作须重新按当时 current 固定检出，不能沿用旧 HEAD。
 
+**[doc 17](17_容器构建缓存与按服务发布设计.md) §4.2 起的工具版本：**回退工具不再按 current 的源码版本选择。旧工具要求应用镜像标签等于快照的 `release_id`，会拒绝带复用标签的快照，从旧 current 取工具会阻断回到带复用标签的 previous。首次正式启用 doc 17 之前，在本机运维 README 记录一份已通过离线验收且支持 doc 17 的完整工具 SHA；每次手动操作把该目录固定到这个 SHA（或后续已核验、能读取现场及目标快照的固定工具 SHA），核对 HEAD 和干净状态。`current` 和 `previous` 只用来确定现场与回退目标，即使回退后 current 的源码早于 doc 17，工具检出也使用已核验的 doc 17 版本。手动发布仍把检出固定到要发布的源码。
+
 部署手册的相对命令须明确从上述目录执行，或改用下面的脚本绝对路径。脚本默认 Compose 路径按脚本自身位置解析，与调用者当前目录不同；目标快照加载后再选择目标 Compose。以下只演示已完成暂停、目标/工具及兼容性核验后的手动回退调用，不执行构建或 bootstrap；占位值必须替换为已核实值：
 
 ```bash
 set -euo pipefail
 OPS_SOURCE=/home/iw-runner/insightweave-ops/source
 D=/home/iw-runner/insightweave-runtime
-EXPECTED_TOOL_SHA=REPLACE_WITH_VERIFIED_CURRENT_SOURCE_SHA
+EXPECTED_TOOL_SHA=REPLACE_WITH_VERIFIED_DOC17_TOOL_SHA   # 本机运维 README 记录的、已核验且支持 doc 17 的工具提交
 TARGET_RELEASE_ID=REPLACE_WITH_VERIFIED_CURRENT_OR_PREVIOUS_RELEASE_ID
 
 ACTUAL_TOOL_SHA=$(sudo -u iw-runner git -C "$OPS_SOURCE" rev-parse HEAD)

@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# deploy.sh —— 本地发布编排（doc 13 §6/§7/§8.1；任务 4；后端 env 随发布同步见 doc 16 §3）
+# deploy.sh —— 本地发布编排（doc 13 §6/§7/§8.1；任务 4；后端 env 随发布同步见 doc 16 §3；
+#              按服务决定替换范围见 doc 17 §3.3、§4.2）
 # 用法：
 #   deploy.sh bootstrap <release_id>   首次安装/重试（§6）
 #   deploy.sh release   <release_id>   日常发布（§7.1/§7.4）；必须提供 CANDIDATE_APP_CONFIG_DIR，
-#                                      且 release_id 不能是当前 current（doc 16 §3.1）
-#   deploy.sh rollback  <release_id>   仅 current/previous（§7.3.1）
+#                                      且 release_id 不能是当前 current（doc 16 §3.1）。只替换镜像或
+#                                      配置有变化的应用；都不变时不进入维护，只做只读验收
+#   deploy.sh rollback  <release_id>   仅 current/previous（§7.3.1）；按目标快照重建三个应用
 # 仅在本机执行；与 GitHub Actions 调同一脚本。测试经 DOCKER_BIN/CURL_BIN/
 # PYTHON_BIN/COMPOSE_FILE/DEPLOY_ROOT 注入替身。
 set -euo pipefail
@@ -116,9 +118,50 @@ load_release_snapshot() {  # 三应用身份和 Compose 同时切换，保留当
   COMPOSE_FILE="${settings[3]}"
 }
 
-verify_running_images() {
+verify_running_images() {  # verify_running_images <release_id> [--backends-only]
   $PYTHON_BIN "$MANIFEST_TOOL" verify-running --snapshot "$RELEASES_DIR/$1" \
-    --env-file "$ENV_FILE" --project "$PROJECT"
+    --env-file "$ENV_FILE" --project "$PROJECT" "${@:2}"
+}
+
+# ---------------------------------------------------------------- 基线与替换范围（doc 17 §3.3）
+
+candidate_manifest_path() {  # 候选清单：CANDIDATE_MANIFEST，或 Compose 所在目录下的 candidate-<release_id>.json
+  printf '%s' "${CANDIDATE_MANIFEST:-$(dirname "$COMPOSE_FILE")/candidate-$1.json}"
+}
+
+check_candidate() {  # check_candidate <release_id> <current>：候选结构、基线与复用镜像（§3.3、§4.1）
+  # 每个应用一行：<应用> TAB <build|reuse> TAB <镜像引用>
+  local rid="$1" current="$2" source_sha candidate
+  source_sha=$(git -C "$(dirname "$MANIFEST_TOOL")/../.." rev-parse HEAD) || return 1
+  candidate="$(candidate_manifest_path "$rid")"
+  $PYTHON_BIN "$MANIFEST_TOOL" check-candidate --candidate "$candidate" --release-id "$rid" \
+    --source-sha "$source_sha" --base-snapshot "$RELEASES_DIR/$current" --env-file "$ENV_FILE"
+}
+
+check_bootstrap_candidate() {  # check_bootstrap_candidate <release_id>：首次安装只接受首次安装模式的候选（§4.1）
+  # bootstrap 使用三应用全量构建的候选：没有发布基线，三个镜像都是本次构建的
+  local rid="$1" source_sha candidate
+  source_sha=$(git -C "$(dirname "$MANIFEST_TOOL")/../.." rev-parse HEAD) || return 1
+  candidate="$(candidate_manifest_path "$rid")"
+  $PYTHON_BIN "$MANIFEST_TOOL" check-candidate --candidate "$candidate" --release-id "$rid" \
+    --source-sha "$source_sha" --bootstrap
+}
+
+verify_running_backends() {  # verify_running_backends <release_id>：两个后端须以该快照记录的镜像在运行
+  if ! verify_running_images "$1" --backends-only; then
+    log "运行中的后端与 current=$1 的镜像不符、已停止、缺失或无法确认：未创建候选快照、未排空。请按现有恢复流程执行 rollback $1"
+    return 1
+  fi
+}
+
+compose_diff() {  # compose_diff <current>：当前快照与候选 Compose 的规范化定义比较，输出定义有变化的三个应用
+  # 候选就是实际指定的 "$COMPOSE_FILE" 本身（可以不叫 compose.yaml，和 snapshot_release 用的是同一个文件）；
+  # 它所在的目录是项目目录，也是挂载资产的基准目录。
+  # 基础服务、服务集合、共享资源或基础服务挂载资产变化时，清单工具报错并非零退出（退出普通应用发布）
+  local out
+  out=$($PYTHON_BIN "$MANIFEST_TOOL" compose-diff --current "$RELEASES_DIR/$1" \
+    --candidate "$COMPOSE_FILE" --env-file "$ENV_FILE" --project "$PROJECT") || return 1
+  printf '%s' "${out#APPS_CHANGED=}"
 }
 
 preflight_existing_services() {
@@ -276,10 +319,9 @@ check_shared_credential_key() {  # check_shared_credential_key <metaweave.env> <
   fi
 }
 
-config_change_log() {  # 每个服务一行：只含服务名与新增、修改、删除的变量名（doc 16 §3.2）
-  local svc
-  for svc in $BACKENDS; do
-    $PYTHON_BIN - "$svc" "$CANDIDATE_APP_CONFIG_DIR/$svc.env" "$(formal_env_file "$svc")" <<'PY' || return 1
+config_changes() {  # config_changes <service>：候选 raw env 相对正式 env 的变化，只含变量名；无变化时输出"无变化"
+  # doc 17 §3.3：raw 规则按 KEY=VALUE 映射比较，值保留等号后的首尾空格；这份输出同时决定后端是否替换
+  $PYTHON_BIN - "$1" "$CANDIDATE_APP_CONFIG_DIR/$1.env" "$(formal_env_file "$1")" <<'PY' || return 1
 import sys
 
 service, candidate, formal = sys.argv[1:4]
@@ -303,9 +345,8 @@ parts = [
     for label, names in (("新增", added), ("修改", changed), ("删除", removed))
     if names
 ]
-print(f"{service}：" + ("；".join(parts) if parts else "无变化"))
+print("；".join(parts) if parts else "无变化")
 PY
-  done
 }
 
 promote_app_config() {  # 验收通过后更新正式配置（doc 16 §3.2 第 4 步）；调用方负责失败后的恢复
@@ -428,15 +469,15 @@ undrain() {  # 成功路径收尾：移除 marker → 两个后端 leave（§7.4
 
 # ---------------------------------------------------------------- 应用替换/恢复
 
-frontend_image_matches() {  # frontend 容器在运行且镜像即目标
+frontend_image_state() {  # frontend_image_state <目标镜像引用>（doc 17 §3.3）
+  # 0=容器在运行且镜像引用、实际 image ID 都是目标；1=已确认未运行或不一致；2=无法确认
   local want="$1" running image actual expected
-  running=$(compose ps --status running -q frontend 2>/dev/null | head -1)
+  running=$(compose ps --status running -q frontend 2>/dev/null) || return 2
   [ -n "$running" ] || return 1
-  image=$($DOCKER_BIN inspect --format '{{.Config.Image}}' "$running" 2>/dev/null || true)
-  [ "$image" = "insightweave/frontend:$want" ] || return 1
-  actual=$($DOCKER_BIN inspect --format '{{.Image}}' "$running") || return 1
-  expected=$($DOCKER_BIN image inspect --format '{{.Id}}' "insightweave/frontend:$want") || return 1
-  [ "$actual" = "$expected" ]
+  image=$($DOCKER_BIN inspect --format '{{.Config.Image}}' "$running") || return 2
+  actual=$($DOCKER_BIN inspect --format '{{.Image}}' "$running") || return 2
+  expected=$($DOCKER_BIN image inspect --format '{{.Id}}' "$want") || return 2
+  [ "$image" = "$want" ] && [ "$actual" = "$expected" ]
 }
 
 frontend_reload() {  # 保留容器时刷新代理解析（§4.1）
@@ -444,22 +485,36 @@ frontend_reload() {  # 保留容器时刷新代理解析（§4.1）
   compose exec -T frontend nginx -s reload >/dev/null 2>&1
 }
 
-bring_up_apps() {  # 后端先替换并等健康，再 frontend（保留匹配则 reload）
+bring_up_apps() {  # bring_up_apps <service>...：只替换显式列出的服务（doc 17 §3.3）
+  # 先切换列入集合的后端并等健康，再处理前端：列入集合则强制重建；未列入而后端有替换时保留并 reload，
+  # 刷新上游地址。正常发布传 replace 集合；失败恢复和手动回退传全部三个应用，即使前端镜像相同
+  # 也重新应用目标 Compose，这样才能恢复同镜像下的旧 env 或旧 Compose。
   # 显式 return 1：调用侧 || ok=0 会禁用 set -e，不能依赖隐式失败（审核 P1）
-  local rid="$1"
-  if ! compose up -d --no-deps --force-recreate metaweave nl2sql >/dev/null; then
-    log "后端容器替换命令失败"
-    return 1
+  local svc frontend_replace=0 backend_replaced=0
+  local -a backends=()
+  for svc in "$@"; do
+    case "$svc" in
+      metaweave|nl2sql) backends+=("$svc") ;;
+      frontend) frontend_replace=1 ;;
+      *) log "未知的应用服务：$svc"; return 1 ;;
+    esac
+  done
+  if [ "${#backends[@]}" -gt 0 ]; then
+    if ! compose up -d --no-deps --force-recreate "${backends[@]}" >/dev/null; then
+      log "后端容器替换命令失败"
+      return 1
+    fi
+    wait_healthy "${backends[@]}" || return 1
+    backend_replaced=1
   fi
-  wait_healthy metaweave nl2sql || return 1
-  if frontend_image_matches "$rid"; then
+  if [ "$frontend_replace" = 1 ]; then
+    compose up -d --no-deps --force-recreate frontend >/dev/null || return 1
+  elif [ "$backend_replaced" = 1 ]; then
     if ! frontend_reload; then
       log "frontend 保留但 nginx reload 失败"
       return 1
     fi
     log "frontend 容器保留（镜像匹配），已 nginx reload"
-  else
-    compose up -d --no-deps --force-recreate frontend >/dev/null || return 1
   fi
   wait_healthy frontend || return 1
   return 0
@@ -576,6 +631,9 @@ cmd_bootstrap() {
     fi
     die "已有 current=$current：新版本请用 release（§7.3.1）"
   fi
+  # doc 17 §4.1：首次安装用三应用全量构建的候选。普通发布的候选带着基线和复用的镜像，不能借 bootstrap
+  # 绕过 release 的基线核验；在创建快照、初始化和维护之前拒绝。
+  check_bootstrap_candidate "$rid" || return 1
   snapshot_release "$rid" || return 1
   load_release_snapshot "$rid" || return 1
   # doc 16 §3.2：bootstrap 登记的快照就是此后每次 release 的 current 基线，必须按 format: raw 读取后端 env，
@@ -610,17 +668,46 @@ cmd_bootstrap() {
 
 # ---------------------------------------------------------------- release（§7.1/§7.4）
 
+release_without_replacement() {  # release_without_replacement <release_id> <current> <previous>（doc 17 §3.3）
+  # 没有容器需要替换的发布：不进入维护、不排空、不改正式配置，只做只读验收后登记新版本。
+  # 验收失败时不推进版本引用，现场与进入发布之前完全相同。
+  local rid="$1" current="$2" previous="$3"
+  log "没有容器需要替换：只读验收后登记新版本"
+  if ! verify_running_images "$rid" || ! apps_smoke public; then
+    log "零变更发布的验收失败：current 保持 $current，现场未改动"
+    return 1
+  fi
+  state_write ready "$rid" "$previous" "release $rid（无容器替换）" || return 1
+  cleanup_candidate_app_config
+  log "发布完成（无容器替换）：current=$rid previous=${previous:-无}"
+  return 0
+}
+
 cmd_release() {
-  local rid="$1" phase current previous changes
+  local rid="$1" phase current previous changes="" config_changed=0 replace_all=0
+  local candidate_plan="" app_compose_changes="" svc app action image frontend_target="" frontend_state
+  local -a replace=() plan=()
+  local -A config_change=()
   phase=$(state_get phase); current=$(state_get current); previous=$(state_get previous)
   [ "$phase" = ready ] || die "release 只接受 ready 现场（当前：${phase:-无状态}）"
   # doc 16 §3.1：应用新配置必须用新的 release_id；同版本只读核验走 bootstrap/rollback
   [ "$current" != "$rid" ] \
     || die "release $rid 与当前 current 相同：应用新配置必须使用新的 release_id（doc 16 §3.1）"
   [ ! -e "$CONTROL_DIR/maintenance" ] || die "存在维护标记：先恢复（rollback）"
+  [ -z "$(state_get pending_config_release_id)" ] \
+    || die "有待恢复的配置发布（pending_config_release_id 非空）：先执行 rollback $current（doc 16 §3.3）"
   check_candidate_app_config "$rid"
   # 在变更前确认旧版本具备可用快照，不猜测旧格式里缺失的信息。
   check_release_snapshot "$current" || return 1
+  # doc 17 §3.3：以下三项都在创建候选快照之前、锁内完成，被拒时现场和版本引用都不变。
+  # 候选须基于现场的 current，复用的镜像等于 current 清单；两个后端须以 current 的镜像在运行。
+  candidate_plan=$(check_candidate "$rid" "$current") || return 1
+  verify_running_backends "$current" || return 1
+  # 基础服务的定义、服务集合、共享资源或挂载资产变化时退出普通应用发布；
+  # 只有应用定义变化时保守地重建三个应用。
+  app_compose_changes=$(compose_diff "$current") || return 1
+  [ -z "$app_compose_changes" ] \
+    || { replace_all=1; log "应用的 Compose 定义变化（$app_compose_changes）：重建三个应用"; }
   snapshot_release "$rid" || return 1
   load_release_snapshot "$rid" || return 1
   # doc 16：当前快照和候选快照都必须按 raw 读取后端 env，否则正式配置会被错误解析
@@ -629,10 +716,53 @@ cmd_release() {
   compare_protected_app_config || return 1
   check_shared_credential_key "$CANDIDATE_APP_CONFIG_DIR/metaweave.env" \
     "$CANDIDATE_APP_CONFIG_DIR/nl2sql.env" || return 1
-  changes=$(config_change_log) || return 1
+  for svc in $BACKENDS; do
+    config_change["$svc"]=$(config_changes "$svc") || return 1
+    changes+="$svc：${config_change[$svc]}"$'\n'
+    [ "${config_change[$svc]}" = 无变化 ] || config_changed=1
+  done
+  # doc 17 §3.3：replace 集合。镜像引用或 image ID 变化的应用（本次构建）、候选 raw env 有变化
+  # 的后端都要替换；前端没列入时按运行身份决定保留，还是补启动/替换。
+  [ "$replace_all" = 0 ] || replace=(metaweave nl2sql frontend)
+  while IFS=$'\t' read -r app action image; do
+    [ -n "$app" ] || continue
+    [ "$app" != frontend ] || frontend_target="$image"
+    if [ "$action" = build ]; then
+      plan+=("$app：镜像变化（$image）")
+      if [ "$replace_all" = 0 ]; then replace+=("$app"); fi
+    else
+      plan+=("$app：复用镜像 $image")
+    fi
+  done <<< "$candidate_plan"
+  [ -n "$frontend_target" ] || { log "候选清单没有 frontend 的计划"; return 1; }
+  for svc in $BACKENDS; do
+    [ "${config_change[$svc]}" = 无变化 ] || plan+=("$svc：配置变化（${config_change[$svc]}）")
+    if [ "${config_change[$svc]}" != 无变化 ] && [ "$replace_all" = 0 ] \
+       && [[ " ${replace[*]-} " != *" $svc "* ]]; then
+      replace+=("$svc")
+    fi
+  done
+  if [ "$replace_all" = 0 ] && [[ " ${replace[*]-} " != *" frontend "* ]]; then
+    frontend_state=0
+    frontend_image_state "$frontend_target" || frontend_state=$?
+    [ "$frontend_state" != 2 ] || { log "无法确认 frontend 的运行状态或镜像身份，停止发布"; return 1; }
+    if [ "$frontend_state" = 1 ]; then
+      replace+=(frontend)
+      plan+=("frontend：未运行或镜像身份与目标不一致，补启动或替换（$frontend_target）")
+    else
+      plan+=("frontend：容器保留")
+    fi
+  fi
+  local entry
+  for entry in "${plan[@]}"; do log "计划 $entry"; done
   use_candidate_app_config  # 目标配置预检、创建候选容器和验收使用候选配置
   precheck_ports || return 1
   preflight_existing_services "$rid" || return 1
+  if [ "${#replace[@]}" -eq 0 ]; then
+    release_without_replacement "$rid" "$current" "$previous" || return 1
+    return 0
+  fi
+  log "替换范围：${replace[*]}"
   # doc 16 §3.2 第 3 步：排空旧容器使用正式配置。旧容器是用当前快照和正式 env 创建的，
   # 所以先切回当前快照和正式配置排空；排空后再载入候选快照、切到候选配置重建。
   load_release_snapshot "$current" || return 1
@@ -642,14 +772,15 @@ cmd_release() {
   drain
   load_release_snapshot "$rid" || return 1
   use_candidate_app_config
-  bring_up_apps "$rid" || ok=0
+  bring_up_apps "${replace[@]}" || ok=0
   if [ "$ok" = 1 ]; then
     apps_smoke maintenance || ok=0
     if [ "$ok" = 1 ]; then
       if undrain; then apps_smoke public || ok=0; else ok=0; fi
     fi
     if [ "$ok" = 1 ]; then verify_running_images "$rid" || ok=0; fi
-    if [ "$ok" = 1 ] && ! promote_app_config "$rid"; then
+    # 两个后端的配置都没有变化时不改写正式文件，也就不登记待恢复 ID
+    if [ "$ok" = 1 ] && [ "$config_changed" = 1 ] && ! promote_app_config "$rid"; then
       # doc 16 §3.3 可处理的错误。登记待恢复 ID 成功之后正式文件才开始被替换，所以以状态里的登记为准：
       # 已登记则先从登记的备份恢复两份正式文件；未登记则正式文件尚未改动，不需要恢复。
       # 两种情况都走下面的原版本自动恢复。
@@ -672,7 +803,8 @@ cmd_release() {
       precheck_ports || return 1
       preflight_existing_services "$current" --allow-missing-backends || return 1
       load_release_snapshot "$current" || return 1
-      bring_up_apps "$current"
+      # 恢复时三个应用都强制重建：同镜像下也要把 env 和 Compose 恢复成 current 的（doc 17 §4.2）
+      bring_up_apps metaweave nl2sql frontend
       apps_smoke maintenance
       undrain; apps_smoke public
       verify_running_images "$current" || return 1
@@ -722,7 +854,8 @@ cmd_rollback() {
   preflight_existing_services "$rid" --allow-missing-backends || return 1
   state_write deploying "$current" "$previous" "rollback $rid"
   drain
-  bring_up_apps "$rid"
+  # 手动回退按目标快照重建三个应用，即使前端镜像与现场相同也重新应用目标 Compose（doc 17 §4.2）
+  bring_up_apps metaweave nl2sql frontend
   apps_smoke maintenance
   undrain; apps_smoke public
   verify_running_images "$rid" || return 1

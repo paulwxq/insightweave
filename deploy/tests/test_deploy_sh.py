@@ -84,6 +84,7 @@ PY
       echo "sha256:$(printf '%s' "insightweave/$app:$rid" | sha256sum | cut -d' ' -f1)"; exit 0
     fi
     if [ "$2" = "--format" ] && [ "$3" = "{{.Config.Image}}" ]; then
+      [ "$DEPLOY_FRONTEND_INSPECT_FAIL" != 1 ] || exit 8
       echo "$DEPLOY_FRONTEND_IMAGE"; exit 0
     fi
     # 新版持续 unhealthy，恢复阶段的第二次后端 up 之后转为 healthy
@@ -103,7 +104,18 @@ if [ "$1" = "compose" ]; then
   # Doc 16：记录每次 Compose 调用实际使用的两个后端 env 文件（候选或正式），单独落盘不混进调用日志；
   # exec 的调用带多行脚本参数，压成一行才能按调用逐条解析
   printf 'ENVFILES %s :: METAWEAVE_ENV_FILE=%s NL2SQL_ENV_FILE=%s\n' "${ALL//$'\n'/ }" "${METAWEAVE_ENV_FILE--}" "${NL2SQL_ENV_FILE--}" >> "$DEPLOY_ROOT/envfiles.log"
+  # 与真实 Compose 一致：config --no-interpolate 之外的子命令都先插值整份文件，三个应用镜像变量缺一不可。
+  # deploy.sh 在加载快照之前就会经清单工具查询容器，那时 deploy.env 里可以没有这三项，须由清单工具按快照提供。
+  if [[ " $ALL " != *" config "* ]] && { [ -z "${METAWEAVE_IMAGE:-}" ] || [ -z "${NL2SQL_IMAGE:-}" ] || [ -z "${FRONTEND_IMAGE:-}" ]; }; then
+    echo 'required variable METAWEAVE_IMAGE is missing a value, check your deployment configuration' >&2; exit 15
+  fi
   case "$ALL" in
+    *" config "*)
+      # doc 17：规范化渲染（compose config --no-interpolate … --format json）的替身。按 -f 指向的
+      # Compose 文件为每个服务和每个顶层资源各给一个摘要，见 COMPOSE_RENDER
+      file=""; prev=""
+      for arg in "$@"; do [ "$prev" = -f ] && file="$arg"; prev="$arg"; done
+      exec /usr/bin/python3 "$DEPLOY_COMPOSE_RENDER" "$file" ;;
     *" run "*)
       if [[ "$ALL" == *"--scope infra"* ]]; then echo "infra $ALL" >> "$LOG"; else echo "config $ALL" >> "$LOG"; fi
       if [ "$DEPLOY_TARGET_CONFIG_FAIL" = 1 ] && [[ "$ALL" == *"load_base_db_agent_config"* ]]; then
@@ -153,6 +165,9 @@ if [ "$1" = "compose" ]; then
         *"-q"*)
           [ -n "$DEPLOY_ABSENT_SERVICE" ] && [ "${@: -1}" = "$DEPLOY_ABSENT_SERVICE" ] && [ ! -f "$DEPLOY_ROOT/.live-$DEPLOY_ABSENT_SERVICE" ] && exit 0
           [[ " $DEPLOY_ABSENT_SERVICES " == *" ${@: -1} "* ]] && [ ! -f "$DEPLOY_ROOT/.live-${@: -1}" ] && exit 0
+          # 与真实的 compose ps 一致：不带 --all 时已停止的容器不在列表里（doc 17 的运行身份核对依赖这一点）
+          [ -n "$DEPLOY_STOPPED_SERVICE" ] && [ "${@: -1}" = "$DEPLOY_STOPPED_SERVICE" ] \
+            && [ ! -f "$DEPLOY_ROOT/.live-$DEPLOY_STOPPED_SERVICE" ] && [[ " $ALL " != *" --all "* ]] && exit 0
           case "${@: -1}" in
             metaweave|nl2sql|frontend|postgres|neo4j|milvus|attu) echo "$DEPLOY_CID-${@: -1}" ;;
             *) echo "$DEPLOY_CID" ;;
@@ -239,7 +254,37 @@ if [ "$DEPLOY_TEST_INTERRUPT" = backup-fail ] && [[ "${@: -1}" = */config/.pendi
 exec /usr/bin/install "$@"
 """
 
+# doc 17：compose config --no-interpolate --no-env-resolution --no-path-resolution --format json 的替身。
+# 真实的渲染把锚点合并进各服务；这里退一步，按 Compose 文件的文本为每个服务和每个顶层资源
+# （services 之外，如 volumes、x-logging）各给一个摘要：改动哪一段，哪一项的摘要就变。
+# 输出里没有任何 env 取值。锚点合并的真实语义由 test_release_manifest.py 用真实 Compose 渲染验证。
+COMPOSE_RENDER = r'''import hashlib, json, sys
+
+text = open(sys.argv[1], encoding="utf-8").read()
+services, rendered_top, top, service, body = {}, {}, None, None, []
+digest = lambda lines: {"h": hashlib.sha256("\n".join(lines).encode()).hexdigest()}
+for line in text.splitlines():
+    if not line.strip() or line.lstrip().startswith("#"):
+        continue
+    indent = len(line) - len(line.lstrip())
+    if indent == 0:
+        top, service, body = line.split(":", 1)[0].strip(), None, []
+        continue
+    if top == "services":
+        if indent == 2:
+            service, body = line.split(":", 1)[0].strip(), []
+            services.setdefault(service, [])
+        services[service].append(line)
+    else:
+        body.append(line)
+        rendered_top[top] = digest(body)
+rendered = {"name": "stub", "services": {name: digest(lines) for name, lines in services.items()}}
+rendered.update(rendered_top)
+print(json.dumps(rendered))
+'''
+
 BACKENDS = ("metaweave", "nl2sql")
+APPS = ("metaweave", "nl2sql", "frontend")
 # Doc 16：正式 env 是已生成的 raw 文件；受保护变量（控制令牌、数据源加密密钥）默认与候选一致
 FORMAL_ENV = "DEPLOY_CONTROL_TOKEN=t0k\nSOURCE_CREDENTIAL_KEY=cr3d\nAPP_SETTING=old-value\n"
 CANDIDATE_ENV = (
@@ -324,28 +369,60 @@ class Env:
         (self.plugin / "driver.py").write_text(PLUGIN_DRIVER)
         self.base["DEPLOY_PLUGIN_FIXTURE"] = str(self.plugin)
         self.candidate = self.root / "candidate-R1.json"
-        self.candidate.write_text(json.dumps(self.manifest("R1")))
+        self.candidate.write_text(json.dumps(self.candidate_data()))
         self.base["CANDIDATE_MANIFEST"] = str(self.candidate)
+        self.compose_render = tmp_path / "compose_render.py"
+        self.compose_render.write_text(COMPOSE_RENDER, encoding="utf-8")
+        self.base["DEPLOY_COMPOSE_RENDER"] = str(self.compose_render)
 
-    def manifest(self, rid):
+    @staticmethod
+    def entry(app, tag, digest=False):
+        """一个应用在清单里的条目。digest：带构建输入摘要（同一应用、同一镜像标签的摘要固定）。"""
+        image = f"insightweave/{app}:{tag}"
+        data = {
+            "image": image,
+            "image_id": "sha256:" + hashlib.sha256(image.encode()).hexdigest(),
+        }
+        if digest:
+            data["build_input_sha256"] = hashlib.sha256(f"{app}:{tag}".encode()).hexdigest()
+        return data
+
+    def candidate_data(self, rid="R1", base="R0", build=APPS, reuse=None):
+        """ci.sh 为本次发布生成的候选清单（doc 17 §4.1）：build 里的应用是本次构建并带本次标签，
+        其余沿用 reuse 里的 {应用: 标签}，与基线清单里的条目相同。"""
+        reuse = reuse or {}
+        return {
+            "release_id": rid,
+            "source_sha": SOURCE_SHA,
+            "deployment_contract_version": 1,
+            "base_release_id": base,
+            "applications": {
+                app: self.entry(app, rid if app in build else reuse[app], digest=True)
+                for app in APPS
+            },
+        }
+
+    def write_candidate(self, **selection):
+        """按给定选择重写默认候选清单（R1，以 R0 为基线）。"""
+        self.candidate.write_text(json.dumps(self.candidate_data(**selection)))
+        return self.candidate
+
+    def manifest(self, rid, digests=False, tags=None):
+        tags = tags or {}
         return {
             "release_id": rid,
             "source_sha": SOURCE_SHA,
             "deployment_contract_version": 1,
             "applications": {
-                app: {
-                    "image": f"insightweave/{app}:{rid}",
-                    "image_id": "sha256:"
-                    + hashlib.sha256(f"insightweave/{app}:{rid}".encode()).hexdigest(),
-                }
-                for app in ("metaweave", "nl2sql", "frontend")
+                app: self.entry(app, tags.get(app, rid), digest=digests)
+                for app in APPS
             },
         }
 
-    def snapshot(self, rid):
+    def snapshot(self, rid, digests=False, tags=None):
         target = self.root / "releases" / rid
         target.mkdir(parents=True, exist_ok=True)
-        manifest = self.manifest(rid)
+        manifest = self.manifest(rid, digests, tags)
         manifest["upstream_images"] = {
             "POSTGRES_IMAGE": "p@1",
             "NEO4J_IMAGE": "n@1",
@@ -361,13 +438,18 @@ class Env:
             manifest["config_hashes"][name] = hashlib.sha256(contents).hexdigest()
         (target / "manifest.json").write_text(json.dumps(manifest))
 
-    def run(self, *args, rid="R1", extra=None):
+    def run(self, *args, rid="R1", extra=None, bootstrap_candidate=True):
         env = {**self.base, **(extra or {})}
         cmd = (
             ["bash", str(SCRIPT), args[0], args[1].replace("RID", rid)]
             if len(args) == 2
             else ["bash", str(SCRIPT), *args]
         )
+        if len(cmd) == 4 and cmd[2] == "bootstrap" and bootstrap_candidate:
+            # 首次安装只接受 bootstrap 模式的候选（doc 17 §4.1）：没有发布基线，三个镜像都是本次标签
+            self.candidate.write_text(
+                json.dumps(self.candidate_data(rid=cmd[3], base=None)), encoding="utf-8"
+            )
         return subprocess.run(
             cmd, env=env, capture_output=True, text=True, timeout=120, check=False
         )
@@ -976,11 +1058,12 @@ class TestSameVersionRecovery:
         assert "up-marker absent" not in env.calls()
 
     @pytest.mark.parametrize(
-        "failure", ["none", "metaweave", "nl2sql", "smoke", "image"]
+        "failure", ["none", "metaweave", "nl2sql", "smoke"]
     )
     def test_drain_timeout_only_marks_ready_after_confirming_original_site(
         self, tmp_path, failure
     ):
+        # 运行中的后端镜像不符（原 image 故障）自 doc 17 起在排空之前就被拒绝，见 TestDoc17Replacement
         env = Env(tmp_path)
         env.set_state("ready", current="R0", previous="P")
         extra = {"DEPLOY_ACTIVE": "2"}
@@ -988,8 +1071,6 @@ class TestSameVersionRecovery:
             extra["DEPLOY_LEAVE_FAIL_SERVICE"] = failure
         elif failure == "smoke":
             extra["FAIL_SMOKE_MODE"] = "--mode public"
-        elif failure == "image":
-            (env.root / ".live-nl2sql").write_text("BAD")
         result = env.run("release", "R1", extra=extra)
         assert result.returncode != 0
         assert env.state()["phase"] == (
@@ -1228,7 +1309,9 @@ class TestFinalReviewRegressions:
         assert env.state()["phase"] == "ready" and env.state()["previous"] == "P"
         assert (env.root / ".live-frontend").read_text().strip() == "R0"
 
-    def test_matching_frontend_image_is_kept_and_reloaded(self, tmp_path):
+    def test_rollback_recreates_frontend_even_when_its_image_matches(self, tmp_path):
+        """doc 17 §4.2：手动回退按目标快照重建全部三个应用，即使前端镜像与现场相同，
+        也重新应用目标 Compose，这样才能恢复同镜像下的旧配置；保留并 reload 只属于正常发布。"""
         env = Env(tmp_path)
         env.set_state("recovery_required", current="R0", previous="P")
         result = env.run(
@@ -1237,11 +1320,14 @@ class TestFinalReviewRegressions:
             extra={"DEPLOY_FRONTEND_IMAGE": "insightweave/frontend:R0"},
         )
         assert result.returncode == 0, result.stderr
-        assert "nginx -s reload" in env.calls()
-        assert not any(
-            line.startswith("up ") and line.endswith(" frontend")
-            for line in env.calls().splitlines()
-        )
+        ups = [line for line in env.calls().splitlines() if line.startswith("up ")]
+        assert [line.split("up -d --no-deps --force-recreate ", 1)[1] for line in ups] == [
+            "metaweave nl2sql",
+            "frontend",
+        ]
+        assert "nginx -s reload" not in env.calls()
+        assert env.state()["phase"] == "ready" and env.state()["previous"] == "P"
+        assert (env.root / ".live-frontend").read_text().strip() == "R0"
 
     @pytest.mark.parametrize(
         "fault", ["truncated", "not_maintaining", "failed_transport"]
@@ -1994,3 +2080,514 @@ class TestAppConfigRollback:
         assert state["phase"] == "recovery_required"
         assert state["pending_config_release_id"] == "R1"
         assert (env.pending / "R1" / "previous" / "metaweave.env").exists()
+
+
+# ---------------------------------------------------------------- doc 17：按服务决定替换范围
+
+
+def ups(env) -> list[str]:
+    """按发生顺序列出每次应用替换（up --force-recreate）的服务集合。"""
+    return [
+        line.split("up -d --no-deps --force-recreate ", 1)[1]
+        for line in env.calls().splitlines()
+        if line.startswith("up ") and "--force-recreate" in line
+    ]
+
+
+def live_tags(env) -> dict[str, str]:
+    """现场三个应用容器实际运行的镜像标签（替身在 up 时按实际镜像变量记录）。"""
+    return {
+        app: (env.root / f".live-{app}").read_text().strip()
+        if (env.root / f".live-{app}").exists()
+        else "R0"
+        for app in APPS
+    }
+
+
+def deploy_copy_changed(tmp_path, old=None, new=None) -> Path:
+    """复制一套部署配置，可选地改动 Compose 里的一处文本，用作本次发布的候选 Compose。"""
+    target = tmp_path / "candidate-deploy"
+    for name in SNAPSHOT_FILES:
+        (target / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / "deploy" / name, target / name)
+    if old is not None:
+        compose = target / "compose.yaml"
+        text = compose.read_text(encoding="utf-8")
+        assert old in text, old
+        compose.write_text(text.replace(old, new, 1), encoding="utf-8")
+    return target
+
+
+class TestDoc17Replacement:
+    """doc 17 §3.3、§4.1、§4.2：按服务决定替换范围。
+
+    默认现场：current=R0（快照带构建输入摘要，此后才能复用它的镜像），previous=P，三个应用都以
+    R0 的镜像运行，前端容器的镜像引用与目标一致；候选 R1 以 R0 为基线，两份后端配置都没有变化。
+    """
+
+    FRONTEND_R0 = {"DEPLOY_FRONTEND_IMAGE": "insightweave/frontend:R0"}
+
+    def _site(self, env, previous="P"):
+        env.set_state("ready", current="R0", previous=previous)
+        env.snapshot("R0", digests=True)
+        for service in BACKENDS:  # 候选配置与正式配置相同
+            (env.pending / "R1" / f"{service}.env").write_text(FORMAL_ENV, encoding="utf-8")
+
+    def _keep(self, env, *build, **extra):
+        """候选只构建 build 里的应用，其余复用 R0 的镜像。"""
+        reuse = {app: "R0" for app in APPS if app not in build}
+        env.write_candidate(build=build, reuse=reuse)
+        return env.run("release", "R1", extra={**self.FRONTEND_R0, **extra})
+
+    def test_image_change_replaces_only_that_backend_and_keeps_the_frontend(self, tmp_path):
+        env = Env(tmp_path)
+        self._site(env)
+        result = self._keep(env, "nl2sql")
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == ["nl2sql"]
+        assert live_tags(env) == {"metaweave": "R0", "nl2sql": "R1", "frontend": "R0"}
+        calls = env.calls()
+        assert "nginx -s reload" in calls  # 保留前端：刷新上游地址
+        assert calls.index("/_deploy/enter") < calls.index("up -d")  # 仍进入维护并排空
+        assert "--mode maintenance" in calls and "--mode public" in calls
+        state = env.state()
+        assert (state["current"], state["previous"], state["phase"]) == ("R1", "R0", "ready")
+        # 发布日志记录每个服务的构建、复用、替换结果
+        for line in (
+            "计划 metaweave：复用镜像 insightweave/metaweave:R0",
+            "计划 nl2sql：镜像变化（insightweave/nl2sql:R1）",
+            "计划 frontend：复用镜像 insightweave/frontend:R0",
+            "计划 frontend：容器保留",
+            "替换范围：nl2sql",
+        ):
+            assert line in result.stdout, line
+        # 新快照由混合镜像组成：NL2SQL 是本次标签，其余沿用 R0 的标签
+        manifest = json.loads((env.root / "releases/R1/manifest.json").read_text())
+        assert [manifest["applications"][app]["image"] for app in APPS] == [
+            "insightweave/metaweave:R0",
+            "insightweave/nl2sql:R1",
+            "insightweave/frontend:R0",
+        ]
+
+    def test_env_change_replaces_that_backend_with_the_unchanged_image(self, tmp_path):
+        """只改 nl2sql 的 .env 或 Docker 覆盖值：不构建镜像，只替换 NL2SQL 并注入候选 env。"""
+        env = Env(tmp_path)
+        self._site(env)
+        (env.pending / "R1" / "nl2sql.env").write_text(CANDIDATE_ENV, encoding="utf-8")
+        result = self._keep(env)
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == ["nl2sql"]
+        assert live_tags(env) == {app: "R0" for app in APPS}
+        assert change_log(result) == [
+            "metaweave：无变化",
+            "nl2sql：修改 APP_SETTING",
+        ]
+        recreate = next(line for line in env.envfiles() if "force-recreate nl2sql" in line)
+        assert envfiles_of(recreate) == candidate_binding(env)
+        assert env.formal["nl2sql"].read_text(encoding="utf-8") == CANDIDATE_ENV
+        assert env.formal["metaweave"].read_text(encoding="utf-8") == FORMAL_ENV
+        assert "pending_config_release_id" not in env.state()
+
+    def test_frontend_image_change_replaces_only_the_frontend(self, tmp_path):
+        env = Env(tmp_path)
+        self._site(env)
+        result = self._keep(env, "frontend")
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == ["frontend"]
+        assert live_tags(env) == {"metaweave": "R0", "nl2sql": "R0", "frontend": "R1"}
+        assert "nginx -s reload" not in env.calls()
+        assert env.formal["metaweave"].read_text(encoding="utf-8") == FORMAL_ENV
+
+    def test_shared_backend_input_change_replaces_both_backends_and_reloads_frontend(self, tmp_path):
+        env = Env(tmp_path)
+        self._site(env)
+        result = self._keep(env, "metaweave", "nl2sql")
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == ["metaweave nl2sql"]
+        assert live_tags(env) == {"metaweave": "R1", "nl2sql": "R1", "frontend": "R0"}
+        assert "nginx -s reload" in env.calls()
+
+    def test_release_without_any_change_replaces_nothing_and_keeps_previous(self, tmp_path):
+        """只改文档之类与构建、运行无关的内容：零现场变更，登记新的 current，previous 保持。"""
+        env = Env(tmp_path)
+        self._site(env)
+        result = self._keep(env)
+        assert result.returncode == 0, result.stderr
+        calls = env.calls()
+        assert ups(env) == []
+        assert "/_deploy/enter" not in calls and "--mode maintenance" not in calls
+        assert "--mode public" in calls  # 只读验收：整套身份和公共冒烟
+        assert not (env.root / "control/maintenance").exists()
+        assert live_tags(env) == {app: "R0" for app in APPS}
+        state = env.state()
+        assert (state["current"], state["previous"], state["phase"]) == ("R1", "P", "ready")
+        assert (env.root / "releases/R1/manifest.json").is_file()  # 新 current 的源码与快照
+        assert not (env.pending / "R1").exists()
+        assert all(path.read_text(encoding="utf-8") == FORMAL_ENV for path in env.formal.values())
+        assert "无容器替换" in result.stdout
+
+    def test_failed_readonly_acceptance_keeps_the_version_references(self, tmp_path):
+        env = Env(tmp_path)
+        self._site(env)
+        before = env.state()
+        result = self._keep(env, FAIL_SMOKE_MODE="--mode public")
+        assert result.returncode != 0
+        assert ups(env) == [] and "/_deploy/enter" not in env.calls()
+        assert env.state() == before and not (env.root / "control/maintenance").exists()
+
+    @pytest.mark.parametrize("fault", ["old-image", "absent", "stopped"])
+    def test_backend_not_running_the_current_image_is_rejected_before_any_change(
+        self, tmp_path, fault
+    ):
+        """两个后端都须以 current 清单记录的镜像在运行：否则在创建候选快照、写 deploying 和排空之前停止。"""
+        env = Env(tmp_path)
+        self._site(env)
+        extra = {}
+        if fault == "old-image":
+            (env.root / ".live-nl2sql").write_text("OLD")
+        else:
+            extra["DEPLOY_" + fault.upper() + "_SERVICE"] = "nl2sql"
+        before = env.state()
+        result = env.run("release", "R1", extra={**self.FRONTEND_R0, **extra})
+        assert result.returncode != 0
+        output = result.stdout + result.stderr
+        assert "nl2sql" in output and "rollback R0" in output
+        assert not (env.root / "releases/R1").exists()
+        assert "/_deploy/enter" not in env.calls() and ups(env) == []
+        assert env.state() == before
+        assert not (env.root / "control/maintenance").exists()
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            {"DEPLOY_ABSENT_SERVICE": "frontend"},
+            {"DEPLOY_STOPPED_SERVICE": "frontend"},
+            {"DEPLOY_FRONTEND_IMAGE": "insightweave/frontend:OTHER"},
+            {"DEPLOY_FRONTEND_IMAGE": ""},
+        ],
+        ids=["absent", "stopped", "other-image", "unknown-image"],
+    )
+    def test_frontend_not_running_the_target_image_is_started_or_replaced(self, tmp_path, extra):
+        """前端未运行或实际镜像身份与目标不一致：对照现行预检补启动或替换前端，后端保留。"""
+        env = Env(tmp_path)
+        self._site(env)
+        changes = {**self.FRONTEND_R0, **extra}
+        result = self._keep(env, **changes)
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == ["frontend"]
+        assert live_tags(env) == {app: "R0" for app in APPS}
+        assert env.state()["current"] == "R1"
+
+    def test_unconfirmed_frontend_state_stops_the_release(self, tmp_path):
+        env = Env(tmp_path)
+        self._site(env)
+        before = env.state()
+        result = self._keep(env, DEPLOY_FRONTEND_INSPECT_FAIL="1")
+        assert result.returncode != 0
+        assert "无法确认 frontend" in result.stdout + result.stderr
+        assert "/_deploy/enter" not in env.calls() and ups(env) == []
+        assert env.state() == before and not (env.root / "control/maintenance").exists()
+
+    def test_candidate_built_against_another_base_is_rejected_without_a_snapshot(self, tmp_path):
+        """构建期间 current 被其他发布或回退改动：拒绝过期候选，不创建它的发布快照目录。"""
+        env = Env(tmp_path)
+        self._site(env)
+        env.write_candidate(base="P")
+        before = env.state()
+        result = env.run("release", "R1")
+        assert result.returncode != 0 and "过期" in result.stderr
+        assert not (env.root / "releases/R1").exists()
+        assert "/_deploy/enter" not in env.calls() and ups(env) == [] and env.state() == before
+
+    def test_forged_reuse_in_the_candidate_is_rejected_without_a_snapshot(self, tmp_path):
+        """候选里标成复用的镜像必须在 current 清单里：伪造的复用标签不能进入快照。"""
+        env = Env(tmp_path)
+        self._site(env)
+        env.write_candidate(build=(), reuse={"metaweave": "R0", "nl2sql": "R9", "frontend": "R0"})
+        before = env.state()
+        result = env.run("release", "R1")
+        assert result.returncode != 0 and "nl2sql" in result.stderr
+        assert not (env.root / "releases/R1").exists()
+        assert "/_deploy/enter" not in env.calls() and ups(env) == [] and env.state() == before
+
+    def test_pending_config_release_blocks_the_release_before_any_change(self, tmp_path):
+        env = Env(tmp_path)
+        self._site(env)
+        path = env.root / "state" / "deployment.json"
+        data = json.loads(path.read_text())
+        data["pending_config_release_id"] = "X1"
+        path.write_text(json.dumps(data))
+        before = env.state()
+        result = env.run("release", "R1")
+        assert result.returncode != 0 and "pending_config_release_id" in result.stderr
+        assert not (env.root / "releases/R1").exists()
+        assert "/_deploy/enter" not in env.calls() and ups(env) == [] and env.state() == before
+
+    @pytest.mark.parametrize(
+        ("old", "new", "named"),
+        [
+            ("max-size: 10m", "max-size: 20m", "x-logging"),  # 七个服务共用的锚点
+            ("    mem_limit: 2g\n", "    mem_limit: 4g\n", "postgres"),
+        ],
+    )
+    def test_infrastructure_compose_change_is_rejected_before_the_site_changes(
+        self, tmp_path, old, new, named
+    ):
+        env = Env(tmp_path)
+        self._site(env)
+        target = deploy_copy_changed(tmp_path, old, new)
+        before = env.state()
+        result = env.run(
+            "release", "R1", extra={"COMPOSE_FILE": str(target / "compose.yaml"), **self.FRONTEND_R0}
+        )
+        assert result.returncode != 0
+        assert named in result.stderr and "退出普通应用发布" in result.stderr
+        assert not (env.root / "releases/R1").exists()
+        assert "/_deploy/enter" not in env.calls() and ups(env) == []
+        assert env.state() == before and not (env.root / "control/maintenance").exists()
+        assert live_tags(env) == {app: "R0" for app in APPS}
+
+    @pytest.mark.parametrize(
+        "asset", ["postgres/01-create-databases.sh", "milvus/embedEtcd.yaml", "milvus/user.yaml"]
+    )
+    def test_infrastructure_mount_asset_change_is_rejected_before_the_site_changes(
+        self, tmp_path, asset
+    ):
+        env = Env(tmp_path)
+        self._site(env)
+        target = deploy_copy_changed(tmp_path)
+        changed = target / asset
+        changed.write_text(changed.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8")
+        before = env.state()
+        result = env.run(
+            "release", "R1", extra={"COMPOSE_FILE": str(target / "compose.yaml"), **self.FRONTEND_R0}
+        )
+        assert result.returncode != 0
+        assert asset in result.stderr and "退出普通应用发布" in result.stderr
+        assert not (env.root / "releases/R1").exists()
+        assert "/_deploy/enter" not in env.calls() and ups(env) == [] and env.state() == before
+
+    def test_restoring_infrastructure_inputs_lets_the_release_continue(self, tmp_path):
+        """纠正 PR 把基础服务输入恢复成 current 的内容，并保留可独立发布的应用改动：发布可以继续。"""
+        env = Env(tmp_path)
+        self._site(env)
+        target = deploy_copy_changed(tmp_path, "max-size: 10m", "max-size: 20m")
+        rejected = env.run(
+            "release", "R1", extra={"COMPOSE_FILE": str(target / "compose.yaml"), **self.FRONTEND_R0}
+        )
+        assert rejected.returncode != 0
+        fixed = deploy_copy_changed(tmp_path, "    stop_grace_period: 150s\n", "    stop_grace_period: 160s\n")
+        env.write_candidate(build=(), reuse={app: "R0" for app in APPS})
+        result = env.run(
+            "release", "R1", extra={"COMPOSE_FILE": str(fixed / "compose.yaml"), **self.FRONTEND_R0}
+        )
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == ["metaweave nl2sql", "frontend"]  # 只有应用定义变化：保守地重建三个应用
+        assert env.state()["current"] == "R1"
+
+    @pytest.mark.parametrize(
+        ("old", "new", "named"),
+        [
+            ("max-size: 10m", "max-size: 20m", "x-logging"),  # 共享变更
+            ("    mem_limit: 2g\n", "    mem_limit: 4g\n", "postgres"),  # 基础服务定义
+        ],
+    )
+    def test_comparison_uses_the_named_candidate_file_not_the_default_name(
+        self, tmp_path, old, new, named
+    ):
+        """COMPOSE_FILE 可以指向别的文件名：比较必须用它本身，不能退回同目录的 compose.yaml。"""
+        env = Env(tmp_path)
+        self._site(env)
+        target = deploy_copy_changed(tmp_path, old, new)
+        named_file = target / "compose.other.yaml"
+        (target / "compose.yaml").rename(named_file)  # 被改动的文件换一个名字
+        shutil.copy2(REPO_ROOT / "deploy/compose.yaml", target / "compose.yaml")  # 同目录留一份没改的
+        before = env.state()
+        result = env.run(
+            "release", "R1", extra={"COMPOSE_FILE": str(named_file), **self.FRONTEND_R0}
+        )
+        assert result.returncode != 0
+        assert named in result.stderr and "退出普通应用发布" in result.stderr
+        assert not (env.root / "releases/R1").exists()  # 创建快照之前拒绝
+        assert "/_deploy/enter" not in env.calls() and ups(env) == []  # 排空之前拒绝
+        assert env.state() == before and live_tags(env) == {app: "R0" for app in APPS}
+
+    def test_named_candidate_file_is_also_what_gets_registered_and_checked_for_app_changes(
+        self, tmp_path
+    ):
+        env = Env(tmp_path)
+        self._site(env)
+        target = deploy_copy_changed(tmp_path, "    stop_grace_period: 150s\n", "    stop_grace_period: 160s\n")
+        named_file = target / "compose.other.yaml"
+        (target / "compose.yaml").rename(named_file)
+        shutil.copy2(REPO_ROOT / "deploy/compose.yaml", target / "compose.yaml")
+        env.write_candidate(build=(), reuse={app: "R0" for app in APPS})
+        result = env.run(
+            "release", "R1", extra={"COMPOSE_FILE": str(named_file), **self.FRONTEND_R0}
+        )
+        assert result.returncode == 0, result.stderr
+        assert "应用的 Compose 定义变化（metaweave）" in result.stdout  # 改动在指定的文件里
+        assert ups(env) == ["metaweave nl2sql", "frontend"]
+        registered = (env.root / "releases/R1/compose.yaml").read_text(encoding="utf-8")
+        assert "stop_grace_period: 160s" in registered  # 快照登记的也是这个文件
+
+    @staticmethod
+    def _symlinked_candidate(tmp_path, change_real_asset):
+        """候选 Compose 是符号链接：别名目录 candidate-deploy 里留着一份没改的资产副本，
+        compose.alias.yaml 指向 elsewhere/compose.yaml（定义相同）；资产改动只出现在 elsewhere。"""
+        alias_dir = deploy_copy_changed(tmp_path)
+        real_dir = tmp_path / "elsewhere"
+        shutil.copytree(alias_dir, real_dir)
+        (alias_dir / "compose.yaml").unlink()
+        alias = alias_dir / "compose.alias.yaml"
+        alias.symlink_to(real_dir / "compose.yaml")
+        if change_real_asset:
+            script = real_dir / "postgres" / "01-create-databases.sh"
+            script.write_text(
+                script.read_text(encoding="utf-8") + "\n# changed where the symlink points\n",
+                encoding="utf-8",
+            )
+        return alias, real_dir
+
+    def test_symlinked_candidate_compose_cannot_hide_a_changed_mount_asset(self, tmp_path):
+        """快照登记的是 Compose 真实文件所在目录的资产，比较也必须核对同一处：
+        别名目录里没改的副本不能让基础服务挂载文件的变化绕过去。"""
+        env = Env(tmp_path)
+        self._site(env)
+        alias, _ = self._symlinked_candidate(tmp_path, change_real_asset=True)
+        before = env.state()
+        result = env.run("release", "R1", extra={"COMPOSE_FILE": str(alias), **self.FRONTEND_R0})
+        assert result.returncode != 0
+        assert "postgres/01-create-databases.sh" in result.stderr
+        assert "退出普通应用发布" in result.stderr
+        assert not (env.root / "releases/R1").exists()  # 创建快照之前拒绝，改动过的脚本没有进快照
+        assert "/_deploy/enter" not in env.calls() and ups(env) == []  # 没有排空，没有切换容器
+        assert env.state() == before and live_tags(env) == {app: "R0" for app in APPS}
+
+    def test_symlinked_candidate_compose_with_unchanged_assets_registers_the_real_files(self, tmp_path):
+        env = Env(tmp_path)
+        self._site(env)
+        alias, real_dir = self._symlinked_candidate(tmp_path, change_real_asset=False)
+        env.write_candidate(build=(), reuse={app: "R0" for app in APPS})
+        result = env.run("release", "R1", extra={"COMPOSE_FILE": str(alias), **self.FRONTEND_R0})
+        assert result.returncode == 0, result.stderr
+        assert env.state()["current"] == "R1"
+        registered = env.root / "releases/R1"
+        for name in SNAPSHOT_FILES:  # 登记的是符号链接指向的真实文件和它所在目录的资产
+            assert (registered / name).read_bytes() == (real_dir / name).read_bytes(), name
+
+    def test_fresh_bootstrap_rejects_a_release_candidate(self, tmp_path):
+        """首次安装只接受 bootstrap 模式的候选：没有发布基线，三个镜像都是本次构建的。
+        普通发布的候选带着基线和复用的镜像，不能借 bootstrap 绕过 release 的基线核验。"""
+        env = Env(tmp_path)
+        env.write_candidate(base="R0", build=("metaweave",), reuse={"nl2sql": "R0", "frontend": "R0"})
+        result = env.run("bootstrap", "R1", bootstrap_candidate=False)
+        assert result.returncode != 0
+        assert "bootstrap" in result.stderr and "候选" in result.stderr
+        assert env.state() == {}  # 创建快照、初始化和维护之前就停止
+        assert not (env.root / "releases/R1").exists()
+        assert ups(env) == [] and "/_deploy/enter" not in env.calls() and "01-create-databases" not in env.calls()
+
+    @pytest.mark.parametrize("fault", ["no-digests", "one-digest", "no-base-key"])
+    def test_fresh_bootstrap_rejects_a_candidate_without_digests_or_base(self, tmp_path, fault):
+        """doc 17 §4.1：新栈的基线要带三个构建输入摘要（base_release_id 为 null），否则此后每次发布
+        只能全部重建。为历史版本补登记快照的手工路径不经过 deploy.sh bootstrap。"""
+        env = Env(tmp_path)
+        data = env.candidate_data(base=None)
+        if fault == "one-digest":
+            data["applications"]["nl2sql"].pop("build_input_sha256")
+        else:
+            for entry in data["applications"].values():
+                entry.pop("build_input_sha256")
+        if fault == "no-base-key":
+            data.pop("base_release_id")
+        env.candidate.write_text(json.dumps(data))
+        result = env.run("bootstrap", "R1", bootstrap_candidate=False)
+        assert result.returncode != 0
+        assert "bootstrap" in result.stderr or "摘要" in result.stderr
+        assert env.state() == {}  # 创建快照、初始化和维护之前就停止
+        assert not (env.root / "releases/R1").exists()
+        assert ups(env) == [] and "/_deploy/enter" not in env.calls()
+        assert "01-create-databases" not in env.calls() and not (env.root / "control/maintenance").exists()
+
+    def test_candidate_from_ci_bootstrap_registers_as_the_baseline(self, tmp_path):
+        """ci.sh --bootstrap 生成的候选：base_release_id 为 null，三个镜像都是本次标签，带三个摘要。"""
+        env = Env(tmp_path)
+        result = env.run("bootstrap", "R1")  # Env.run 为 bootstrap 写出的就是这种候选
+        assert result.returncode == 0, result.stderr
+        manifest = json.loads((env.root / "releases/R1/manifest.json").read_text())
+        assert manifest["base_release_id"] is None
+        assert all(
+            entry["image"] == f"insightweave/{app}:R1" and len(entry["build_input_sha256"]) == 64
+            for app, entry in manifest["applications"].items()
+        )
+        assert env.state()["current"] == "R1" and env.state()["phase"] == "ready"
+
+    def test_registered_legacy_snapshot_can_be_released_from_and_rolled_back_to(self, tmp_path):
+        """正对照：按 doc 16 登记的快照没有摘要，仍可作为发布基线，也可以回退到它。"""
+        env = Env(tmp_path)
+        env.set_state("ready", current="R0", previous="P")  # 两份快照都没有 build_input_sha256
+        assert all(
+            "build_input_sha256" not in entry
+            for rid in ("R0", "P")
+            for entry in json.loads((env.root / "releases" / rid / "manifest.json").read_text())["applications"].values()
+        )
+        result = env.run("release", "R1")
+        assert result.returncode == 0, result.stderr
+        assert (env.state()["current"], env.state()["previous"]) == ("R1", "R0")
+        result = env.run("rollback", "R0")
+        assert result.returncode == 0, result.stderr
+        assert (env.state()["current"], env.state()["previous"]) == ("R0", "R1")
+        assert live_tags(env) == {app: "R0" for app in APPS}
+
+    def test_failed_release_restores_the_original_images_and_the_formal_config(self, tmp_path):
+        """切换后冒烟失败：恢复原镜像组合和原正式配置，三个应用全部按 current 重建并使用正式 env。"""
+        env = Env(tmp_path)
+        self._site(env)
+        result = self._keep(env, "metaweave", FAIL_SMOKE_MODE="--mode public")
+        assert result.returncode != 0
+        assert ups(env) == ["metaweave", "metaweave nl2sql", "frontend"]  # 发布只替换 metaweave；恢复重建三个
+        assert live_tags(env) == {app: "R0" for app in APPS}
+        state = env.state()
+        assert (state["current"], state["previous"], state["phase"]) == ("R0", "P", "ready")
+        assert all(path.read_text(encoding="utf-8") == FORMAL_ENV for path in env.formal.values())
+        assert "pending_config_release_id" not in state and not (env.pending / "R1").exists()
+        recovery = [line for line in env.envfiles() if "force-recreate frontend" in line]
+        assert envfiles_of(recovery[-1]) == formal_binding(env)
+        assert compose_file_of(recovery[-1]) == str(env.root / "releases" / "R0" / "compose.yaml")
+
+    def test_failed_env_only_release_restores_the_formal_config_with_the_same_images(self, tmp_path):
+        """同镜像只改 env：新容器读取候选配置后验收失败，恢复时仍用原镜像重建三个应用，
+        并从登记的备份恢复原正式配置。"""
+        env = Env(tmp_path)
+        self._site(env)
+        (env.pending / "R1" / "nl2sql.env").write_text(CANDIDATE_ENV, encoding="utf-8")
+        result = self._keep(env, FAIL_SMOKE_MODE="--mode public")
+        assert result.returncode != 0
+        assert ups(env) == ["nl2sql", "metaweave nl2sql", "frontend"]
+        assert live_tags(env) == {app: "R0" for app in APPS}
+        state = env.state()
+        assert (state["current"], state["previous"], state["phase"]) == ("R0", "P", "ready")
+        assert all(path.read_text(encoding="utf-8") == FORMAL_ENV for path in env.formal.values())
+        assert "pending_config_release_id" not in state and not (env.pending / "R1").exists()
+        lines = env.envfiles()
+        release_up = next(line for line in lines if "force-recreate nl2sql" in line)
+        recovery_up = next(line for line in lines if "force-recreate metaweave nl2sql" in line)
+        assert envfiles_of(release_up) == candidate_binding(env)  # 新容器读取候选配置
+        assert envfiles_of(recovery_up) == formal_binding(env)  # 恢复使用原正式配置
+
+    def test_mixed_snapshot_can_be_rolled_back_to_and_restored(self, tmp_path):
+        """一次发布的快照可以由不同构建版本的镜像组成：回到旧快照，再恢复混合镜像快照，
+        两次都按各自目标快照里的实际镜像重建并通过身份核验。"""
+        env = Env(tmp_path)
+        env.set_state("deploying", current="M", previous="Z")
+        env.snapshot("M", tags={"nl2sql": "Z", "frontend": "Z"})  # M 只重新构建了 metaweave
+        result = env.run("rollback", "Z")
+        assert result.returncode == 0, result.stderr
+        assert live_tags(env) == {app: "Z" for app in APPS}
+        assert (env.state()["current"], env.state()["previous"]) == ("Z", "M")
+        result = env.run("rollback", "M")
+        assert result.returncode == 0, result.stderr
+        assert live_tags(env) == {"metaweave": "M", "nl2sql": "Z", "frontend": "Z"}
+        assert (env.state()["current"], env.state()["previous"]) == ("M", "Z")
+        assert ups(env) == ["metaweave nl2sql", "frontend"] * 2
