@@ -490,7 +490,7 @@ INSIGHTWEAVE_DEPLOY_ROOT/
 - 初次部署没有旧版本可退时如实失败；回退失败时保留诊断，不能把流水线标绿。
 - 不自动回滚数据库结构，也不承诺单机 Compose 零停机。停止旧应用前先完成 §7.5 的排空，再利用 §5.4 的优雅退出余量；排空超时不发送停止命令。
 - leave 或开放后的普通冒烟失败时，保持 deploying，重新写维护标记并 enter，再按同一排空规则尝试恢复；无法安全恢复则写 recovery_required。开放后可能已有新业务请求，不能假定候选容器没有任务而直接停止。
-- 手动回退（doc 15 §8.4）：先暂停自动发布，在独立运维检出 `/home/iw-runner/insightweave-ops/source/` 里执行；工具版本取操作开始时 current 对应的源码提交，脚本写绝对路径。见[部署手册](../deploy/README.md)。
+- 手动回退（doc 15 §8.4）：先暂停自动发布，在独立运维检出 `/home/iw-runner/insightweave-ops/source/` 里执行；工具版本取操作开始时 current 对应的源码提交，脚本写绝对路径。见[部署手册](../deploy/README.md)。[doc 17](17_容器构建缓存与按服务发布设计.md) 起改为固定到已核验、支持 doc 17 的工具提交（记录在本机运维 README）：旧工具要求应用镜像标签等于快照的 `release_id`，会拒绝带复用标签的快照。doc 17 起正常发布只替换镜像或后端配置有变化的应用，都不变时不进入维护；失败恢复和手动回退仍重建三个应用。
 
 本次不引入数据库版本升级或迁移框架。今后新增表字段或升级数据库引擎时，随实际需求提供升级步骤和回退边界，不简单执行“换个数据库镜像标签”。
 
@@ -572,9 +572,9 @@ docker compose --project-name "$compose_project" --env-file "$deploy_env" \
 
 | 接口 | 输入、行为和输出 |
 | --- | --- |
-| `ci.sh <release_id>` | 核对干净源码 SHA、工具和网络，离线测试、构建和候选预检；全部成功才写候选清单；失败非零退出 |
+| `ci.sh <release_id> --base-release <current>` | 核对干净源码 SHA、工具和网络，离线测试、构建和候选预检；全部成功才写候选清单；失败非零退出。doc 17 起日常发布必须带现场的 current 作基线，在测试和构建前核对它，并按构建输入摘要只构建有变化的应用；首次安装用 `ci.sh <release_id> --bootstrap` 构建三个应用 |
 | `deploy.sh bootstrap <release_id>` | 无成功 current 时初始化/重试，按 §6 检查实际运行容器并在变更前排空；ready 同版本仅核验；非 ready 且已有 current 提示 rollback |
-| `deploy.sh release <release_id>` | 只接受 ready 且无维护标记；同版本仅核验且保留 previous，不同版本才更新引用；失败按 §7.4 恢复 |
+| `deploy.sh release <release_id>` | 只接受 ready 且无维护标记；同版本仅核验且保留 previous，不同版本才更新引用；失败按 §7.4 恢复。doc 17 起只替换镜像或后端配置有变化的应用，都不变时不进入维护，只读验收后登记新版本 |
 | `deploy.sh rollback <release_id>` | 目标必须属于 current/previous，再检查快照/镜像/契约；ready 同版本现场一致则仅核验，否则实际恢复；不改数据库，不开放任意历史回退 |
 | `init_platform.py <metaweave|nl2sql|milvus> --mode <initialize|check>` | 在相应后端镜像环境内执行，职责按 §6；不加载真实业务源或调用模型 |
 | `smoke.py --scope infra` | 通过 `exec` 在具备数据库驱动的后端容器内检查 Compose 网络中的基础服务和持久化对象；不要求业务知识已发布 |
@@ -617,7 +617,7 @@ jobs:
         shell: bash
         run: |
           release_id="${GITHUB_SHA:0:12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          bash deploy/scripts/ci.sh "$release_id"
+          bash deploy/scripts/ci.sh "$release_id" --base-release "<现场 current 的 release_id>"   # doc 17；首次安装用 --bootstrap
           bash deploy/scripts/deploy.sh release "$release_id"
 ```
 

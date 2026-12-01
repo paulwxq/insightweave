@@ -19,8 +19,18 @@ import uuid
 from pathlib import Path
 
 APPS = ("metaweave", "nl2sql", "frontend")
+BACKENDS = ("metaweave", "nl2sql")
 UPSTREAMS = ("POSTGRES_IMAGE", "NEO4J_IMAGE", "MILVUS_IMAGE", "ATTU_IMAGE")
 UPSTREAM_SERVICES = dict(zip(("postgres", "neo4j", "milvus", "attu"), UPSTREAMS))
+# doc 17 §3.3：普通应用发布不得改动四个基础服务、共享资源和基础服务挂载的资产
+INFRA_ASSETS = (
+    "postgres/01-create-databases.sh",
+    "milvus/embedEtcd.yaml",
+    "milvus/user.yaml",
+)
+RELEASE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}")
+INPUT_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
 CONFIG_FILES = (
     "compose.yaml",
     "contract.json",
@@ -205,39 +215,216 @@ def contract_version_supported(version: object) -> bool:
     return type(version) is int and version == 1
 
 
-def validate_candidate(
-    data: dict, release_id: str, source_sha: str | None = None
-) -> None:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", release_id):
-        raise ValueError("非法 release_id")
-    if data.get("release_id") != release_id:
-        raise ValueError("候选 release_id 不匹配")
-    if not re.fullmatch(r"[0-9a-f]{40}", str(data.get("source_sha", ""))):
-        raise ValueError("缺少完整源码 SHA")
-    if source_sha is not None and data["source_sha"] != source_sha:
-        raise ValueError("候选 source_sha 与本次 checkout 不一致")
-    if not contract_version_supported(data.get("deployment_contract_version")):
-        raise ValueError("不支持的 deployment_contract_version")
+def _application_entries(data: dict) -> dict:
     apps = data.get("applications")
     if not isinstance(apps, dict) or set(apps) != set(APPS):
         raise ValueError("清单须包含三个应用")
-    for app in APPS:
-        entry = apps[app]
+    return apps
+
+
+def _validate_release(
+    data: dict, release_id: str, source_sha: str | None, *, what: str
+) -> dict[str, bool]:
+    """清单或快照的公共字段；返回每个应用是否沿用较早发布的镜像（doc 17 §4.1）。
+
+    镜像引用须属于对应应用且标签合法：一次发布可以由不同构建版本的镜像组成，
+    没有构建输入摘要的旧快照只用原有字段核验。候选的额外要求见 validate_candidate。
+    """
+    if not RELEASE_ID_RE.fullmatch(release_id):
+        raise ValueError("非法 release_id")
+    if data.get("release_id") != release_id:
+        raise ValueError(f"{what} release_id 不匹配")
+    if not re.fullmatch(r"[0-9a-f]{40}", str(data.get("source_sha", ""))):
+        raise ValueError("缺少完整源码 SHA")
+    if source_sha is not None and data["source_sha"] != source_sha:
+        raise ValueError(f"候选 source_sha 与本次 checkout 不一致")
+    if not contract_version_supported(data.get("deployment_contract_version")):
+        raise ValueError("不支持的 deployment_contract_version")
+    reused = {}
+    for app, entry in _application_entries(data).items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"应用镜像引用不匹配：{app}")
+        _, separator, tag = str(entry.get("image", "")).rpartition(":")
         if (
-            not isinstance(entry, dict)
-            or entry.get("image") != f"insightweave/{app}:{release_id}"
+            not separator
+            or entry["image"] != f"insightweave/{app}:{tag}"
+            or not RELEASE_ID_RE.fullmatch(tag)
         ):
             raise ValueError(f"应用镜像引用不匹配：{app}")
-        if not re.fullmatch(r"sha256:[0-9a-f]{64}", str(entry.get("image_id", ""))):
+        if not IMAGE_ID_RE.fullmatch(str(entry.get("image_id", ""))):
             raise ValueError(f"应用缺少实际 image ID：{app}")
+        if "build_input_sha256" in entry and not INPUT_DIGEST_RE.fullmatch(
+            str(entry["build_input_sha256"])
+        ):
+            raise ValueError(f"应用构建输入摘要无效：{app}")
+        reused[app] = tag != release_id
+    return reused
+
+
+def validate_candidate(
+    data: dict, release_id: str, source_sha: str | None = None
+) -> dict[str, bool]:
+    """ci.sh 产出的候选清单：指明基线，三个应用都带构建输入摘要，复用的镜像沿用基线的标签。
+
+    不带摘要、三个镜像都是本次 release_id 的清单仍可用 `candidate` 命令手工生成，
+    只用于按部署手册为历史版本补登记快照。
+    """
+    reused = _validate_release(data, release_id, source_sha, what="候选")
+    base = data.get("base_release_id")
+    if base is not None and (
+        not isinstance(base, str) or not RELEASE_ID_RE.fullmatch(base)
+    ):
+        raise ValueError("候选 base_release_id 无效")
+    digests = [
+        _application_entries(data)[app].get("build_input_sha256") for app in APPS
+    ]
+    if any(digest is not None for digest in digests) != all(
+        digest is not None for digest in digests
+    ):
+        raise ValueError("候选须为三个应用同时提供构建输入摘要")
+    if base is not None and digests[0] is None:
+        raise ValueError("候选缺少构建输入摘要：请用实现 doc 17 的 ci.sh 生成")
+    if base is None and any(reused.values()):
+        raise ValueError(f"应用镜像引用不匹配：{next(app for app in APPS if reused[app])}")
+    return reused
+
+
+def check_candidate(args: argparse.Namespace) -> None:
+    """锁内核对候选（doc 17 §3.3、§4.1）。
+
+    普通发布：基线就是现场的 current，复用的镜像引用、image ID 和构建输入摘要三项都等于 current 清单，
+    其余镜像是本次新构建的。标准输出每个应用一行：<应用>\\t<build|reuse>\\t<镜像引用>。
+    首次安装（--bootstrap）：候选须是 ci.sh --bootstrap 生成的，没有发布基线，三个镜像都是本次构建的
+    且都带构建输入摘要；不能拿基于已有版本或不带摘要的候选绕过普通发布的基线核验，也不能让新栈的基线缺摘要。
+    """
+    data = read_json(args.candidate)
+    reused = validate_candidate(data, args.release_id, args.source_sha)
+    if args.bootstrap:
+        # 首次安装（doc 17 §4.1）：候选须是 ci.sh --bootstrap 生成的——没有发布基线，三个镜像都是本次构建的，
+        # 三个应用都带构建输入摘要。新栈的基线缺了摘要，此后的日常发布就无从比较、只能每次全部重建。
+        # 为历史版本补登记快照的手工路径（不带摘要的 candidate / snapshot）不经过这里。
+        if (
+            "base_release_id" not in data
+            or data["base_release_id"] is not None
+            or any(reused.values())
+        ):
+            raise ValueError(
+                "bootstrap 只接受首次安装的候选：没有发布基线，三个镜像都是本次构建的；"
+                "基于已有版本的候选请用 release"
+            )
+        if any(
+            _application_entries(data)[app].get("build_input_sha256") is None for app in APPS
+        ):
+            raise ValueError(
+                "首次安装的候选缺少构建输入摘要：请用 ci.sh <release_id> --bootstrap 生成"
+            )
+        verify_local_images(data)
+        return
+    if args.base_snapshot is None or args.env_file is None:
+        raise ValueError("普通发布的候选核对需要 --base-snapshot 和 --env-file；首次安装请加 --bootstrap")
+    base = data.get("base_release_id")
+    current_name = args.base_snapshot.resolve().name
+    if base is None:
+        raise ValueError("普通发布的候选没有指明基线；首次安装请用 bootstrap")
+    if base != current_name:
+        raise ValueError(
+            f"候选基于 {base}，现场 current 是 {current_name or '未知'}："
+            "候选已过期，须按当前基线重新构建"
+        )
+    base_data = load_snapshot(args.base_snapshot, args.env_file)
+    for app in APPS:
+        entry, base_entry = data["applications"][app], base_data["applications"][app]
+        if reused[app] and any(
+            entry.get(key) != base_entry.get(key)
+            for key in ("image", "image_id", "build_input_sha256")
+        ):
+            raise ValueError(f"候选复用的镜像与 current 不符：{app}")
+    verify_local_images(data)
+    for app in APPS:
+        print(f"{app}\t{'reuse' if reused[app] else 'build'}\t{data['applications'][app]['image']}")
+
+
+def compose_config(compose_file: Path, env_file: Path, project: str) -> dict:
+    """Compose 文件的规范化定义：同一项目名，项目目录取该文件所在的目录，不插值、不展开 env_file、
+    不解析相对路径。因此镜像引用、env 路径和文件所在目录不同都不会被当成配置变化，输出里也没有密钥。
+    """
+    compose_file = Path(compose_file)
+    command = shlex.split(os.environ.get("DOCKER_BIN", "docker --context default")) + [
+        "compose",
+        "--project-directory",
+        str(compose_file.parent),
+        "-f",
+        str(compose_file),
+        "--env-file",
+        str(env_file),
+        "--project-name",
+        project,
+        "config",
+        "--no-interpolate",
+        "--no-env-resolution",
+        "--no-path-resolution",
+        "--format",
+        "json",
+    ]
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, timeout=60, check=False
+        )
+        rendered = json.loads(result.stdout) if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("Compose 配置渲染失败") from exc
+    except ValueError:
+        rendered = None
+    if not isinstance(rendered, dict) or not isinstance(rendered.get("services"), dict):
+        raise ValueError("Compose 配置渲染失败")
+    return rendered
+
+
+def compose_changes(
+    current: Path, candidate_compose: Path, env_file: Path, project: str
+) -> dict[str, list[str]]:
+    """当前快照与候选的差异：infra（基础服务或服务集合）、apps（应用服务）、shared（顶层共享资源）、assets（基础服务挂载资产）。
+
+    candidate_compose 是实际指定的候选 Compose 文件本身，可以不叫 compose.yaml。与快照登记
+    （create_snapshot）一样先解析符号链接，再用真实文件所在的目录作为项目目录和挂载资产的基准：
+    登记的是哪一份文件、哪一处资产，比较就核对哪一份。
+    """
+    current = Path(current)
+    candidate_compose = Path(candidate_compose).resolve()
+    before = compose_config((current / "compose.yaml").resolve(), env_file, project)
+    after = compose_config(candidate_compose, env_file, project)
+    candidate = candidate_compose.parent
+    hashes = read_json(current / "manifest.json").get("config_hashes", {})
+    infra, apps = [], []
+    for name in sorted(set(before["services"]) | set(after["services"])):
+        # 服务集合的变化（新增或删掉服务）一律按基础服务变化处理：普通应用发布不改变服务集合
+        if before["services"].get(name) != after["services"].get(name):
+            both = name in before["services"] and name in after["services"]
+            (apps if both and name in APPS else infra).append(name)
+    return {
+        "infra": infra,
+        "apps": apps,
+        "shared": sorted(
+            key
+            for key in set(before) | set(after)
+            if key != "services" and before.get(key) != after.get(key)
+        ),
+        "assets": [
+            name
+            for name in INFRA_ASSETS
+            if not (candidate / name).is_file()
+            or file_hash(candidate / name) != hashes.get(name)
+        ],
+    }
 
 
 def verify_local_images(data: dict) -> None:
     for app, entry in data["applications"].items():
-        if (
-            docker("image", "inspect", "--format", "{{.Id}}", entry["image"])
-            != entry["image_id"]
-        ):
+        try:
+            actual = docker("image", "inspect", "--format", "{{.Id}}", entry["image"])
+        except ValueError as exc:
+            raise ValueError(f"本地镜像不存在或无法读取：{app}") from exc
+        if actual != entry["image_id"]:
             raise ValueError(f"本地镜像 ID 不匹配：{app}")
 
 
@@ -275,7 +462,7 @@ def file_hash(path: Path) -> str:
 
 def load_snapshot(path: Path, env_file: Path) -> dict:
     data = read_json(path / "manifest.json")
-    validate_candidate(data, path.name)
+    _validate_release(data, path.name, None, what="快照")
     hashes = data.get("config_hashes")
     if not isinstance(hashes, dict) or set(hashes) != set(CONFIG_FILES):
         raise ValueError("快照相对配置文件不完整")
@@ -329,6 +516,17 @@ def create_snapshot(args: argparse.Namespace) -> None:
     finally:
         if staging.exists():
             shutil.rmtree(staging)
+
+
+def use_snapshot_images(data: dict) -> None:
+    """让 Compose 的插值使用已核验的目标快照里的三个应用镜像引用（只影响本辅助进程）。
+
+    Compose 执行任何子命令前都先插值整份文件，即使只查询一个服务也需要全部三个应用镜像变量；
+    deploy.env 里可以没有它们，也可能还是早先安装时的标签。逐项取 applications[app].image，
+    不拼本次 release_id：一次发布的快照可以复用较早发布的镜像。
+    """
+    for app in APPS:
+        os.environ[app.upper() + "_IMAGE"] = data["applications"][app]["image"]
 
 
 def running_container(compose: list[str], service: str) -> str:
@@ -496,6 +694,29 @@ def main() -> int:
     candidate.add_argument("--source-sha", required=True)
     candidate.add_argument("--contract", type=Path, required=True)
     candidate.add_argument("--output", type=Path, required=True)
+    candidate.add_argument(
+        "--plan",
+        type=Path,
+        help="release_inputs.py plan 写出的构建计划；省略时三个镜像都按本次 release_id 生成（补登记历史版本用）",
+    )
+    checked = sub.add_parser("check-candidate")
+    checked.add_argument("--candidate", type=Path, required=True)
+    checked.add_argument("--release-id", required=True)
+    checked.add_argument("--source-sha", required=True)
+    checked.add_argument("--base-snapshot", type=Path, help="普通发布：现场 current 的快照目录")
+    checked.add_argument("--env-file", type=Path, help="普通发布：deploy.env，用来加载基线快照")
+    checked.add_argument(
+        "--bootstrap",
+        action="store_true",
+        help="首次安装：候选须没有发布基线，三个镜像都是本次构建的",
+    )
+    difference = sub.add_parser("compose-diff")
+    difference.add_argument("--current", type=Path, required=True, help="现场 current 的快照目录")
+    difference.add_argument(
+        "--candidate", type=Path, required=True, help="实际指定的候选 Compose 文件本身（不是目录）"
+    )
+    difference.add_argument("--env-file", type=Path, required=True)
+    difference.add_argument("--project", required=True)
     snapshot = sub.add_parser("snapshot")
     snapshot.add_argument("--release-id", required=True)
     snapshot.add_argument("--source-sha", required=True)
@@ -509,6 +730,8 @@ def main() -> int:
         action.add_argument("--env-file", type=Path, required=True)
         if command != "load":
             action.add_argument("--project", required=True)
+        if command == "verify-running":
+            action.add_argument("--backends-only", action="store_true")
         if command == "preflight":
             action.add_argument("--allow-missing-backends", action="store_true")
             action.add_argument("--require-open-backends", action="store_true")
@@ -519,43 +742,82 @@ def main() -> int:
         elif args.command == "ports":
             check_ports(args.project)
         elif args.command == "candidate":
+            contract = read_json(args.contract)
+            plan = read_json(args.plan) if args.plan else None
+            if plan is not None and (
+                plan.get("release_id") != args.release_id
+                or plan.get("source_sha") != args.source_sha
+            ):
+                raise ValueError("构建计划与本次发布不一致")
+            planned = (plan or {}).get("applications", {})
+            if plan is not None and (
+                not isinstance(planned, dict) or set(planned) != set(APPS)
+            ):
+                raise ValueError("构建计划须包含三个应用")
+            # 没有构建计划：三个镜像都是本次 release_id（为历史版本补登记快照用，doc 17 之前的格式）
+            applications = {}
+            for app in APPS:
+                if plan is None:
+                    entry = {"image": f"insightweave/{app}:{args.release_id}"}
+                else:
+                    selected = planned[app]
+                    if not isinstance(selected, dict) or selected.get("action") not in (
+                        "build",
+                        "reuse",
+                    ):
+                        raise ValueError(f"构建计划无效：{app}")
+                    entry = {
+                        "image": selected.get("image"),
+                        "build_input_sha256": selected.get("build_input_sha256"),
+                    }
+                if not isinstance(entry["image"], str):
+                    raise ValueError(f"构建计划缺少镜像引用：{app}")
+                entry["image_id"] = docker(
+                    "image", "inspect", "--format", "{{.Id}}", entry["image"]
+                )
+                applications[app] = entry
+            for app in APPS:  # 复用的镜像须仍是计划选定的那一个
+                if planned.get(app, {}).get("action") == "reuse" and applications[app][
+                    "image_id"
+                ] != planned[app].get("image_id"):
+                    raise ValueError(f"复用的镜像 ID 与基线不符：{app}")
             data = {
                 "release_id": args.release_id,
                 "source_sha": args.source_sha,
-                "deployment_contract_version": read_json(args.contract)[
-                    "deployment_contract_version"
-                ],
-                "applications": {
-                    app: {
-                        "image": f"insightweave/{app}:{args.release_id}",
-                        "image_id": docker(
-                            "image",
-                            "inspect",
-                            "--format",
-                            "{{.Id}}",
-                            f"insightweave/{app}:{args.release_id}",
-                        ),
-                    }
-                    for app in APPS
-                },
+                "base_release_id": (plan or {}).get("base_release_id"),
+                "deployment_contract_version": contract["deployment_contract_version"],
+                "applications": applications,
             }
             validate_candidate(data, args.release_id)
             write_json(args.output, data)
         elif args.command == "snapshot":
             create_snapshot(args)
+        elif args.command == "check-candidate":
+            check_candidate(args)
+        elif args.command == "compose-diff":
+            difference = compose_changes(
+                args.current, args.candidate, args.env_file, args.project
+            )
+            blocked = difference["infra"] + difference["shared"] + difference["assets"]
+            if blocked:
+                raise ValueError(
+                    "基础服务的定义、服务集合、共享资源或挂载资产发生变化，退出普通应用发布："
+                    + "、".join(blocked)
+                    + "。涉及基础服务的改动须走单独授权的维护流程；误合并时用纠正 PR "
+                    "把这些输入恢复成 current 快照的内容，保留可独立发布的应用改动"
+                )
+            print("APPS_CHANGED=" + ",".join(difference["apps"]))
         else:
             path = args.snapshot.resolve()
             data = load_snapshot(path, args.env_file)
+            # 一次性检查和运行身份核验都让 Compose 按目标快照插值，不用 deploy.env 或调用方环境里可能缺失、过期的标签
+            if args.command in ("preflight", "verify-running"):
+                use_snapshot_images(data)
             if args.command == "load":
                 for app in APPS:
                     print(data["applications"][app]["image"])
                 print(path / "compose.yaml")
             elif args.command == "preflight":
-                # 只影响本辅助进程；一次性检查使用目标镜像和当前 env，不用旧标签。
-                for app in APPS:
-                    os.environ[app.upper() + "_IMAGE"] = data["applications"][app][
-                        "image"
-                    ]
                 compose = [
                     "compose",
                     "--project-directory",
@@ -575,7 +837,8 @@ def main() -> int:
                     args.require_open_backends,
                 )
             else:
-                for app in APPS:
+                # --backends-only：doc 17 §3.3 发布前只核验两个后端的运行身份，前端由发布脚本按目标镜像判断
+                for app in BACKENDS if args.backends_only else APPS:
                     cid = docker(
                         "compose",
                         "--project-directory",
@@ -597,7 +860,11 @@ def main() -> int:
                     ):
                         raise ValueError(f"运行容器 image ID 不匹配：{app}")
     except (ValueError, OSError, KeyError, TypeError) as exc:
-        label = "宿主端口预检失败" if args.command == "ports" else "发布快照核验失败"
+        label = {
+            "ports": "宿主端口预检失败",
+            "check-candidate": "候选清单核验失败",
+            "compose-diff": "Compose 定义比较未通过",
+        }.get(args.command, "发布快照核验失败")
         print(f"{label}：{exc}", file=sys.stderr)
         return 1
     return 0

@@ -2,6 +2,7 @@
 
 > 对应设计：[doc 13](../docs/13_项目Docker容器化与本地CI_CD发布设计.md) / [doc 13.1](../docs/13.1_镜像与依赖安装明细.md)；发布入口与自动联动见 [doc 15](../docs/15_公开项目与私有部署仓库联动及CI_CD改造方案.md)。
 > 首次实施：2026-11-17，六项任务已完成；发布入口按 doc 15 改造，旧入口 `local-release.yml` 已于 2026-11-24 停用并删除。
+> 构建缓存与按服务发布见 [doc 17](../docs/17_容器构建缓存与按服务发布设计.md)：依赖层独立于源码，按构建输入摘要决定构建范围，按镜像与配置变化决定替换范围（见下文「构建范围与替换范围」）。
 
 ## 架构概览
 
@@ -11,8 +12,8 @@ PR 合并到公开仓 paulwxq/insightweave 的 main
 → main 的 CI 成功后，notify-deploy.yml 请求私有部署仓 paulwxq/insightweave-deploy
 → 私有 deploy.yml 的 verify（托管 Runner）：核验维护者身份与来源
 → 私有 deploy.yml 的 release（本机 Runner，iw-runner 账号，WSL Debian）：复核后检出该源码提交
-    → ci.sh：干净 checkout → 离线测试 → 三镜像构建 → 隔离预检
-    → deploy.sh release：契约/依赖预检 → 排空 → 替换应用容器 → 两阶段冒烟 → 状态就绪
+    → ci.sh --base-release <current>：基线核对 → 干净 checkout → 离线测试 → 构建计划 → 按服务构建 → 隔离预检
+    → deploy.sh release：基线与运行身份核对 → 契约/依赖预检 → 排空 → 替换有变化的应用容器 → 两阶段冒烟 → 状态就绪
 → 私有 deploy.yml 的 finalize（托管 Runner）：确认本次确实部署成功
 → http://localhost:18080 提供完整服务
 ```
@@ -25,9 +26,10 @@ PR 合并到公开仓 paulwxq/insightweave 的 main
 
 普通 `deploy.sh release` 更新已有部署，要求：
 
-- `deployment.json` 的 `phase` 为 `ready`，无维护标记，当前版本的可信快照可用。
+- `deployment.json` 的 `phase` 为 `ready`，无维护标记，当前版本的可信快照可用，没有 `pending_config_release_id`。
 - 四个基础服务 `postgres`、`neo4j`、`milvus`、`attu` 已运行，实际镜像 ID 与目标快照的上游镜像一致，数据库及必要对象等依赖检查通过。
-- 两个现有后端 `metaweave`、`nl2sql` 已运行，部署控制接口可达且状态、契约合法，随后能够完成排空。
+- 两个现有后端 `metaweave`、`nl2sql` 已运行，部署控制接口可达且状态、契约合法，随后能够完成排空；两个后端容器的实际镜像 ID 与 `current` 清单记录的一致（doc 17）。
+- 候选的 Compose 没有改动四个基础服务的定义、服务集合、共享资源，也没有改动 PostgreSQL 初始化脚本和 Milvus 的两个配置文件（doc 17）。
 
 这里要求运行的是**容器**；镜像是构建产物，没有“启动状态”。日常使用建议保持七个项目服务正常，但前端 `frontend` 提前运行并非普通新版本发布的硬性条件，发布过程会按目标版本保留或启动它。Docker Desktop 中其他项目的容器不需要启动。
 
@@ -55,9 +57,9 @@ PR 合并到公开仓 paulwxq/insightweave 的 main
 
 ### 发布快照与旧格式过渡
 
-CI 在三个应用镜像预检成功后生成 `deploy/candidate-<release_id>.json`：完整源码 SHA、统一契约版本、三个应用镜像引用和实际 image ID。Actions 显式通过 `CANDIDATE_MANIFEST` 将该路径传给发布脚本；本机手动使用时也可指定此变量，默认查找仓库 `deploy/` 下的同名文件。清单必须与当前 checkout 的源码 SHA 一致。
+CI 在三个应用镜像预检成功后生成 `deploy/candidate-<release_id>.json`：完整源码 SHA、统一契约版本、三个应用各自实际选中的镜像引用和 image ID、每个应用的构建输入摘要 `build_input_sha256`，以及本次发布所基于的 `base_release_id`（现场 `current`；首次安装为 `null`）。Actions 显式通过 `CANDIDATE_MANIFEST` 将该路径传给发布脚本；本机手动使用时也可指定此变量，默认查找仓库 `deploy/` 下的同名文件。清单必须与当前 checkout 的源码 SHA 一致。
 
-发布前创建 `releases/<release_id>/manifest.json`，增加四项上游镜像引用，以及 `compose.yaml`、`contract.json`、`postgres/01-create-databases.sh`、`milvus/embedEtcd.yaml`、`milvus/user.yaml` 的 SHA256；这些文件按原相对目录复制。先在同目录临时目录准备，再原子改名；同版本输入不一致时拒绝覆盖。真实应用 env 不复制、不计算凭据哈希。
+发布前创建 `releases/<release_id>/manifest.json`，增加四项上游镜像引用，以及 `compose.yaml`、`contract.json`、`postgres/01-create-databases.sh`、`milvus/embedEtcd.yaml`、`milvus/user.yaml` 的 SHA256；这些文件按原相对目录复制。先在同目录临时目录准备，再原子改名；同版本输入不一致时拒绝覆盖。真实应用 env 不复制、不计算凭据哈希。一次发布的快照可以由不同构建版本的镜像组成：复用的镜像沿用原标签，加载和回退只读取这份清单里的实际引用与 ID，不需要再查它最早来自哪次发布（doc 17）。doc 17 之前登记的快照没有构建输入摘要，仍按原有字段核验，可以直接作为首次启用的基线。
 
 手动回退和发布失败后的自动恢复均读取目标快照，固定原项目名和当前受限 env 配置，只替换三个应用。实际容器 image ID 与清单一致、普通冒烟通过后才记录成功。仅有候选目录不授予回退资格，目标仍限于 current/previous。
 
@@ -85,7 +87,29 @@ doc 16 起 `release` 必须带本次发布的候选配置（`CANDIDATE_APP_CONFI
 
 首次 bootstrap 即使没有旧容器，也先写维护标记，再启动服务并初始化。中断重试只排空已确认仍运行的后端，只有数据库容器的现场可以继续。排空超时不替换容器：正常发布尝试 leave 后，须核验原版本的镜像、开放状态和普通请求，全部通过才写回 ready；失败则保持/重新进入维护并标记 `recovery_required`。原先已处于维护的恢复现场，超时继续保持关闭。leave 或普通冒烟失败后，自动恢复先重新写维护标记、enter 并排空，再执行旧版本恢复预检；预检失败也不开放未知现场。本次已经开始的变更若异常退出，退出处理对尚未收尾的 deploying 重建维护标记、尽力 enter 存活后端，再记录 `recovery_required`，不自动标绿或改写版本引用；控制不可达时不能保证该进程已关闭入口，须人工处理。进程被强制终止仍可能保留 deploying，同属需要核验的非就绪现场。
 
-前端保留同时要求镜像引用与实际 image ID 均匹配目标；同标签但实际 ID 不符时强制重建。保留前端则在后端就绪后执行 `nginx -t` 和 reload，再做两阶段冒烟，不能只凭标签相同认定已恢复。
+正常发布保留前端时，要求容器的镜像引用与实际 image ID 均与目标一致；同标签但实际 ID 不符时强制重建。保留前端则在后端就绪后执行 `nginx -t` 和 reload，再做两阶段冒烟，不能只凭标签相同认定已恢复。失败恢复和手动回退不保留容器：三个应用都按目标快照强制重建，同镜像下也重新应用目标 Compose 和 env（doc 17）。
+
+### 构建范围与替换范围（doc 17）
+
+**基线。** 日常发布以 `deployment.json` 的 `current` 快照为基线。`ci.sh <release_id> --base-release <current>` 在测试和构建之前核对：`phase=ready`、`current` 等于传入的基线、没有维护标记、没有 `pending_config_release_id`，基线清单、快照文件和本地镜像有效。手动与自动发布共用这一处检查。首次安装用 `ci.sh <release_id> --bootstrap`，三个应用全部构建；两个模式必须二选一。缺少可信基线或基线镜像 ID 不符时停止，按现有恢复流程处理。
+
+**构建范围。** [`deploy/scripts/release_inputs.py`](scripts/release_inputs.py) 按目标提交的 Git 对象为每个应用计算构建输入摘要 `build_input_sha256`。输入表以脚本为准：三个应用共用的根 `.dockerignore` 与 `ci.sh`；各应用的 Dockerfile、依赖声明、README 和源码目录；两个后端共用的 `deploy/contract.json`、`deploy/runtime/`、`init_platform.py`、`smoke.py`；前端的 `deploy/nginx/default.conf` 与两个 Vite API 地址。仓库里所有已跟踪的 `.gitattributes`（含子目录）和各 Dockerfile 专用的 `Dockerfile.dockerignore` 也计入摘要：前者决定 `git archive` 的输出，仓库里可以没有。摘要与基线相同的应用沿用基线镜像的引用和 ID；不同或基线没有摘要的应用构建并加本次 `release_id` 标签。计算只读取目标提交的对象，Runner 上可以是浅检出；上一次发布失败漏掉的改动，下一次按输入变化一并带入。把整个 `ci.sh` 计入共同摘要是首版的保守选择：改它会让三个应用一起重建。有镜像需要构建时，用 `git archive` 导出整棵提交树作为构建上下文，本机测试生成的文件和被忽略的本地文件不会混入镜像；解包时把权限位固定为 Git 记录的 0644/0755，因为权限位参与 BuildKit 的层缓存键，这样命中与否不随执行者的 umask 变化（本机 Runner 服务是 0022，经 sudo 的交互 shell 是 0002）。预热时也用 `release_inputs.py export` 导出同一提交的上下文，见「网络故障排查与重跑」。
+
+首次安装用 `ci.sh <release_id> --bootstrap`，三个应用全部构建；`deploy.sh bootstrap` 只接受这种候选：没有发布基线，三个镜像都是本次构建的，三个应用都带构建输入摘要。基于已有版本、复用了镜像或不带摘要的候选只能走各自的既有路径（`release` 的基线核验，或为历史版本补登记快照的 `release_manifest.py candidate` / `snapshot`）。
+
+**替换范围。** `deploy.sh release` 在部署锁内、创建候选快照之前核对三件事：候选的 `base_release_id` 等于现场的 `current`（构建期间 `current` 被其他发布或回退改动时拒绝过期候选，不创建它的快照目录）；复用的镜像与 `current` 清单的引用、ID、摘要一致；两个后端都以 `current` 记录的镜像在运行，否则停止并提示执行 `rollback <current>`。随后比较当前快照与候选的 Compose 定义，候选就是实际指定的那个 Compose 文件本身（`COMPOSE_FILE`，可以不叫 `compose.yaml`，与快照登记用的是同一个文件）。然后用候选与当前快照、候选与正式 env 决定 `replace` 集合：
+
+| 变化 | 动作 |
+|---|---|
+| 应用镜像引用或 image ID 变化 | 替换该应用 |
+| 某后端的候选 raw env 有新增、删除或有效值变化 | 替换该后端并注入候选 env；镜像摘要相同时复用现有镜像 |
+| 只有应用的 Compose 定义变化 | 保守地重建三个应用 |
+| 前端未运行或实际镜像身份与目标不一致 | 补启动或替换前端 |
+| 以上都没有变化 | 不进入维护、不排空；只读验收（整套镜像身份和公共冒烟）后登记新的 `current`，`previous` 保持 |
+
+四个基础服务的定义、服务集合、共享资源或挂载资产（PostgreSQL 初始化脚本、Milvus 的两个配置文件）发生变化时，普通应用发布在现场切换之前被拒绝，`current` 和七个容器都保持不变，日志列出产生差异的项。涉及基础服务的改动须走单独授权的维护方案；误合并时用纠正 PR 把这些输入恢复成 `current` 快照的内容，保留可独立发布的应用改动。
+
+有容器需要替换时，仍按现有流程进入维护并排空两个后端，只对 `replace` 集合执行 `up -d --no-deps --force-recreate`：先切换选中的后端并等健康，再切换前端；保留前端时执行 `nginx -t` 和 reload。两个后端的配置都没有变化时不改写正式文件。非空的替换集合成功后，原 `current` 成为 `previous`。切换后的失败按发布前的 `current` 和原正式 env 恢复，三个应用全部重建；手动 `rollback` 也重建三个应用。发布日志为每个应用记录构建、复用、保留或替换的结果及原因，配置差异只记变量名。
 
 ### APOC 文件校验（问题 7，已修正）
 
@@ -140,7 +164,7 @@ git push -u origin <分支>         # 开 PR；云端 CI 通过后合并，无�
 
 **暂停自动发布**（维护或回退之前）：`gh workflow disable notify-deploy.yml --repo paulwxq/insightweave`，读回 `state` 为 `disabled_manually`。停用不取消已经在运行的部署，要等它正常收尾。维护结束并确认后，用 `gh workflow enable notify-deploy.yml --repo paulwxq/insightweave` 恢复。完整程序见 doc 15 §8.3、§8.5。
 
-**只改配置时的发布**（[doc 16](../docs/16_后端环境配置随发布同步设计.md) §3.1）：改了开发 `metaweave/.env`、`nl2sql/.env` 或 `config/overrides/` 之后，没有代码改动可以合并，须经维护者授权重跑一次私有部署。前提与重试相同：来源 CI 对当前 `main` 的最新 attempt 已成功，选定的私有运行已结束、绑定这个 attempt、使用实现 doc 16 的控制提交，本机现场是 `ready` 且没有未决发布。命令是上表第一行 `gh run rerun <私有运行ID> --repo paulwxq/insightweave-deploy`：完整重跑产生新的 attempt 和新的 `release_id`，重新读取当时的两份开发 `.env`，并照常构建、排空、重建和冒烟。没有新的代码改动时这次发布部署的仍是同一份源码。
+**只改配置时的发布**（[doc 16](../docs/16_后端环境配置随发布同步设计.md) §3.1）：改了开发 `metaweave/.env`、`nl2sql/.env` 或 `config/overrides/` 之后，没有代码改动可以合并，须经维护者授权重跑一次私有部署。前提与重试相同：来源 CI 对当前 `main` 的最新 attempt 已成功，选定的私有运行已结束、绑定这个 attempt、使用实现 doc 16 的控制提交，本机现场是 `ready` 且没有未决发布。命令是上表第一行 `gh run rerun <私有运行ID> --repo paulwxq/insightweave-deploy`：完整重跑产生新的 attempt 和新的 `release_id`，重新读取当时的两份开发 `.env`，照常排空、重建和冒烟。没有新的代码改动时这次发布部署的仍是同一份源码；doc 17 起构建输入没有变化就不构建镜像，只替换配置有变化的后端容器（改的是前端两个地址时，只重建前端镜像和容器）。
 
 **发布在更新正式配置时被打断**（doc 16 §3.3）：`deployment.json` 里会留下 `pending_config_release_id`，现场处于 `deploying` 或 `recovery_required`。处理方式与其它非 ready 现场相同：核实后执行 `deploy.sh rollback <current>`；它先从登记的备份（`config/.pending/<那个 release_id>/previous/`）恢复两份正式 env，再恢复当前版本，成功后清除这个字段并清理备份。不要手工删除被引用的 `.pending/` 目录。
 
@@ -151,20 +175,48 @@ git push -u origin <分支>         # 开 PR；云端 CI 通过后合并，无�
 私有部署出现 `early EOF`、下载超时或 `VERIFY_UNAVAILABLE` 时，先从该次 attempt 的日志定位第一处失败。确认旧运行已结束、相关发布没有排队或运行、现场为 `ready` 且当前版本健康。记录目标 `source_sha`、来源 CI 的 run ID 和 attempt。重跑前逐条核对下面三条路径。
 
 1. **Runner 从 GitHub 检出源码。** 用 `iw-runner` 在临时仓库将 `origin` 指向发布使用的公开源码仓，按发布使用的网络路径执行 `git -c protocol.version=2 fetch --no-tags --depth=1 origin "$SOURCE_SHA"`，再核对 `git rev-parse FETCH_HEAD`。以完整传输成功为准。若 GitHub 连接能建立，但反复在传包途中断开，可经维护者授权，从可信本地检出预热闲置 Runner 的 Git 对象缓存。导入前确认这个 SHA 与远端 `main` 和成功的来源 CI 一致，导入后核对对象完整性。正式工作流仍从原 `origin` 检出并核对该 SHA。
-2. **Docker 构建环境下载锁定依赖。** 用与发布构建相同的 Docker 网络路径，从构建日志和锁文件定位失败的依赖，测试完整下载并核对锁定哈希。宿主机、Runner 和 Docker 内的代理分别核对。`ci.sh` 通过 `INSIGHTWEAVE_BUILD_PROXY_URL` 向构建传递代理。若原线路不稳定，可经维护者授权使用已验证的直连或限目标站点的临时转发，用相同提交、Dockerfile、builder 和平台执行 `docker buildx build --output type=cacheonly` 预热构建缓存。发布时确认相应的依赖安装层命中缓存。
+2. **Docker 构建环境下载锁定依赖。** 用与发布构建相同的 Docker 网络路径，从构建日志和锁文件定位失败的依赖，测试完整下载并核对锁定哈希。宿主机、Runner 和 Docker 内的代理分别核对。`ci.sh` 通过 `INSIGHTWEAVE_BUILD_PROXY_URL` 向构建传递代理。若原线路不稳定，可经维护者授权使用已验证的直连或限目标站点的临时转发，用相同提交、Dockerfile、builder 和平台执行 `docker buildx build --output type=cacheonly` 预热构建缓存。doc 17 起正式构建的上下文是目标提交的归档，预热的上下文用同一份源码里的 `python3 deploy/scripts/release_inputs.py export --repo <源码根目录> --source-sha <完整 SHA> --destination <空目录> --build <应用>` 导出，才能与正式构建命中同一批层。发布时确认相应的依赖安装层命中缓存。
 3. **Runner 调用 GitHub API 复核来源。** 用 `iw-runner` 和发布所用的 Python 运行私有仓 `scripts/verify_source_request.py recheck --sha "$SOURCE_SHA" --run-id "$SOURCE_RUN_ID" --attempt "$SOURCE_RUN_ATTEMPT"`。比较代理和直连，以该脚本实际读到目标 SHA 和来源最新 attempt 为准。正式发布会在构建前和切换前各复核一次。若需临时调整 Runner 代理，先取得授权并确认 Runner 空闲，只调整已验证的目标域名，在发布结束后恢复配置，确认 Runner 重新在线。
 
-诊断和预热期间保留 TLS 校验、依赖锁定和来源核验，记录失败步骤、所用线路和验证结果。确认目标仍是远端 `main` 的 HEAD，且来源 CI 的最新 attempt 已成功并与原发布请求一致，再按上节完整重跑对应的私有部署。成功以 `finalize` 通过、现场为 `ready`、发布清单 SHA 与目标一致、三个应用容器运行新版且健康、站点返回 HTTP 200 为准。收尾时关闭临时转发并清理为本次重跑创建的临时 Git 引用。
+诊断和预热期间保留 TLS 校验、依赖锁定和来源核验，记录失败步骤、所用线路和验证结果。确认目标仍是远端 `main` 的 HEAD，且来源 CI 的最新 attempt 已成功并与原发布请求一致，再按上节完整重跑对应的私有部署。成功以 `finalize` 通过、现场为 `ready`、发布清单 SHA 与目标一致、三个应用容器均健康且实际镜像引用与本次快照清单的 `applications` 三项一致（复用的镜像可以保留较早发布的标签，核对命令见[发布清单](AGENT_RELEASE_CHECKLIST.md#51-现场核对)第 5.1 节）、站点返回 HTTP 200 为准。收尾时关闭临时转发并清理为本次重跑创建的临时 Git 引用。
+
+#### NL2SQL 构建在 `uv sync` 下载 PyPI 依赖时反复超时
+
+1. 用正式发布的 BuildKit 在 `RUN` 里分别验证构建代理和直连，完整下载失败的 wheel 并与 `uv.lock` 的 SHA-256 比对。单个 wheel 下载成功只证明该次请求可用。用旧镜像的 `docker run` 做对照时，先使用空虚拟环境和空 uv 缓存。
+2. 如果 BuildKit 的完整安装仍超时，在 WSL 以 `iw-runner` 身份完整下载锁定的大 wheel 并核对哈希。确认 WSL 路线可用后，可经授权启动临时 HTTP CONNECT 转发，仅允许 `pypi.org:443` 和 `files.pythonhosted.org:443`，由 WSL 向原站发起连接，TLS 校验仍由构建容器完成。
+3. 在 Runner 空闲时，以 `iw-runner` 身份执行下例。`SOURCE_SHA` 是本次核对过的完整提交 SHA（40 位），`PYPI_RELAY_URL` 是已验证的临时转发地址，两者都先在同一个 shell 里导出，后者本次只传给 NL2SQL 的预热命令；`SOURCE_ROOT` 是包含该提交的源码根目录（例如已固定到该提交的运维检出）。doc 17 起正式构建的上下文是目标提交的归档，所以先用同一份 `deploy/scripts/release_inputs.py` 把这个提交导出到临时目录，再用归档里的 Dockerfile 和归档目录预热，这样才能与正式构建命中同一批层。本例只适用于由 doc 17 的 `ci.sh` 构建的发布；doc 17 之前的源码由旧 `ci.sh` 用工作区作上下文构建，那一类发布预热时仍要用它的工作区作上下文（`-f nl2sql/Dockerfile .`）。下例适用于前置系统依赖层已命中缓存的情况。若日志先在 `apt-get` 等步骤失败，先排查该步骤所需的网络路径。
+
+   ```bash
+   (
+     set -e
+     : "${SOURCE_SHA:?需要本次核对过的完整提交 SHA（40 位）}" "${PYPI_RELAY_URL:?需要已验证的临时转发地址}"
+     SOURCE_ROOT=/home/iw-runner/insightweave-ops/source
+     CONTEXT_DIR=$(mktemp -d)
+     trap 'rm -rf -- "$CONTEXT_DIR"' EXIT
+     python3 -B "$SOURCE_ROOT/deploy/scripts/release_inputs.py" export \
+       --repo "$SOURCE_ROOT" --source-sha "$SOURCE_SHA" --destination "$CONTEXT_DIR" --build nl2sql
+     docker --context default buildx build --builder default --platform linux/amd64 \
+       --output type=cacheonly --progress=plain \
+       --build-arg "HTTP_PROXY=${PYPI_RELAY_URL:?需要已验证的临时转发地址}" \
+       --build-arg "HTTPS_PROXY=$PYPI_RELAY_URL" \
+       --build-arg 'NO_PROXY=localhost,127.0.0.1,::1,postgres,neo4j,milvus,metaweave,nl2sql,attu,host.docker.internal' \
+       -f "$CONTEXT_DIR/nl2sql/Dockerfile" "$CONTEXT_DIR"
+   )
+   ```
+
+4. 预热完成后关闭临时转发，再按上文核对来源并完整重跑一次正式发布。在正式的 NL2SQL 构建日志里确认 `uv sync` 显示 `CACHED`。如果预热仍超时，先用新的线路证据决定是否再试。
+
+2026-11-30 的 PR #10 发布中，普通构建代理和绕开显式代理都能下载少量 wheel，但完整安装仍卡住。用 WSL 临时转发预热后，原 Dockerfile 约 7 秒装完 107 个锁定依赖，正式发布命中缓存并通过验收。 [私有部署第 3 次运行](https://github.com/paulwxq/insightweave-deploy/actions/runs/46273783168/attempts/3)
 
 ### 手动发布/回退
 
-自动发布停用或不可用时才手动操作，并且先暂停自动发布。工具用独立运维检出 `/home/iw-runner/insightweave-ops/source/`，不依赖 Runner 的 `_work`。每次操作前把它固定到**当前线上版本**（`deployment.json` 的 current）的来源提交，核对 HEAD 和干净状态；脚本写绝对路径。占位值替换为已核实的值：
+自动发布停用或不可用时才手动操作，并且先暂停自动发布。工具用独立运维检出 `/home/iw-runner/insightweave-ops/source/`，不依赖 Runner 的 `_work`。每次操作前把它固定到**已核验、支持 doc 17 的工具提交**（完整 SHA 记录在本机运维 README `/home/iw-runner/insightweave-ops/README.md`），核对 HEAD 和干净状态；脚本写绝对路径。doc 17 之前这里取 current 的来源提交；旧工具要求应用镜像标签等于快照的 `release_id`，会拒绝带复用标签的快照，所以回退工具不再跟随 current 的源码版本，即使回退后 `current` 的源码早于 doc 17 也使用已核验的工具版本。手动发布时检出仍使用要发布的源码。占位值替换为已核实的值：
 
 ```bash
 set -euo pipefail
 OPS_SOURCE=/home/iw-runner/insightweave-ops/source
 D=/home/iw-runner/insightweave-runtime
-EXPECTED_TOOL_SHA=<已核实的 current 来源提交，40 位>
+EXPECTED_TOOL_SHA=<本机运维 README 记录的、已核验且支持 doc 17 的工具提交，40 位>
 TARGET_RELEASE_ID=<已核实的 current 或 previous 的 release_id>
 
 sudo -u iw-runner git -C "$OPS_SOURCE" rev-parse HEAD        # 必须等于 EXPECTED_TOOL_SHA
@@ -175,7 +227,7 @@ sudo -u iw-runner env DEPLOY_ROOT="$D" ENV_FILE="$D/deploy.env" \
   bash "$OPS_SOURCE/deploy/scripts/deploy.sh" rollback "$TARGET_RELEASE_ID"   # 回退（仅 current/previous）
 ```
 
-手动发布（[doc 16](../docs/16_后端环境配置随发布同步设计.md) 起）先暂停自动发布，把运维检出固定到**要发布的版本**（须是已实现 doc 16 的提交），再依次做三步。`OPS_SOURCE`、`D` 沿用上面的取值。生成候选配置的解释器须已装 `python-dotenv==1.2.4`（准备方法见私有部署仓 README 的 Runner 一节）：
+手动发布（[doc 16](../docs/16_后端环境配置随发布同步设计.md) 起）先暂停自动发布，把运维检出固定到**要发布的版本**（须是已实现 doc 16 和 doc 17 的提交），再依次做三步。`OPS_SOURCE`、`D` 沿用上面的取值。生成候选配置的解释器须已装 `python-dotenv==1.2.4`（准备方法见私有部署仓 README 的 Runner 一节）：
 
 ```bash
 RELEASE_ID=<新的发布 ID；唯一，只含字母、数字、_ . ->
@@ -190,7 +242,7 @@ sudo -u iw-runner env DEPLOY_ROOT="$D" \
   --release-id "$RELEASE_ID"
 ```
 
-② 在同一检出按运维 README 的手动构建步骤运行 `ci.sh "$RELEASE_ID"`（离线检查、构建三个镜像、候选预检），并把环境变量 `MANIFEST_OUT` 设为 `$CANDIDATE_MANIFEST`，写出本次发布的候选清单。
+② 在同一检出按运维 README 的手动构建步骤运行 `ci.sh "$RELEASE_ID" --base-release <现场 current 的 release_id>`（基线核对、离线检查、构建计划、按服务构建、候选预检），并把环境变量 `MANIFEST_OUT` 设为 `$CANDIDATE_MANIFEST`，写出本次发布的候选清单。构建范围按各应用的构建输入摘要与 `current` 比较（doc 17），手动发布与自动发布共用同一套检查。
 
 ```bash
 # ③ 发布：把候选清单和候选配置目录一并传给 deploy.sh
@@ -224,7 +276,7 @@ VITE_NL2SQL_API_BASE_URL=http://127.0.0.1:18080
 
 两个值使用浏览器可访问的 Nginx 入口。发布脚本将地址作为构建参数传给 Docker，Vite 将值写入前端 JavaScript。env 文件留在开发工作区。本地 `npm run dev` 继续使用 Vite 的开发配置。以后改宿主机端口时，同时核对这两个地址、Compose 端口映射和后端 Origin 白名单，再构建并发布新镜像。
 
-**生效方式**：后端容器必须真正重建才会读取新配置。经维护者授权，按上面"只改配置时的发布"对最新 main 完整发布一次：新发布生成新的 release_id，排空在途任务、重新创建后端容器（读取新配置），两阶段冒烟通过后标记就绪。它同时会发布最新 main 的代码；当前运行版本与 main 不同时，不会只为了改配置而升级代码。专门的配置重发入口（`reconfigure`）尚未实现。重新触发的方法见上面"追踪、重试与暂停"和 doc 15 §8.4、§8.5。
+**生效方式**：后端容器必须真正重建才会读取新配置。经维护者授权，按上面"只改配置时的发布"对最新 main 完整发布一次：新发布生成新的 release_id，排空在途任务、重新创建配置有变化的后端容器（读取新配置），两阶段冒烟通过后标记就绪；构建输入没有变化时不构建镜像（doc 17）。它同时会发布最新 main 的代码；当前运行版本与 main 不同时，不会只为了改配置而升级代码。专门的配置重发入口（`reconfigure`）尚未实现。重新触发的方法见上面"追踪、重试与暂停"和 doc 15 §8.4、§8.5。
 
 发布时会拒绝三类情况：候选配置里的控制令牌或数据源加密密钥与当前正式值不一致；两个服务的 `SOURCE_CREDENTIAL_KEY` 不一致或缺失。令牌轮换、密钥轮换属于单独的维护操作（doc 16 §4）。
 
@@ -535,8 +587,9 @@ PREVIOUS=$(python3 -c "import json; print(json.load(open('$D/state/deployment.js
 # 列出所有应用镜像 tag
 docker images --format '{{.Repository}}:{{.Tag}}' | grep insightweave/ | sort
 
-# 手动删除：始终保留 current 和 previous 对应的 tag
-# 核对 releases/<release_id>/manifest.json 的镜像引用后再删除旧 tag
+# 手动删除：始终保留 current 和 previous 两份清单引用的全部应用标签
+# doc 17 起一次发布可以复用较早的镜像：被引用的标签可能属于更早的 release_id，
+# 所以按 releases/<release_id>/manifest.json 里 applications 三项的 image 逐个核对后再删，不按 release_id 成批判断
 # 不按模糊名称匹配、不删数据卷
 ```
 

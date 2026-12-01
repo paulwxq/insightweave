@@ -286,10 +286,11 @@ curl --noproxy '*' -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18080/  
 
 | 类别 | 条件 |
 | --- | --- |
-| **必要**。正常 release 的这些检查在排空和替换容器之前拒绝；Runner 离线时分不到执行机，会长时间排队。检查和构建期间仍可能产生候选镜像、临时容器、快照或缓存，所以不据此保证本机资源没有变化，失败后以现场为准 | Docker Desktop 的 Linux 引擎就绪，`iw-runner` 能通过既定的 Docker context 访问它；本机 Runner 在线；`phase` 为 `ready`，没有维护标记，当前版本的可信快照可用；`postgres`、`neo4j`、`milvus`、`attu` 四个基础服务和 `metaweave`、`nl2sql` 两个后端在运行并通过预检 |
+| **必要**。正常 release 的这些检查在排空和替换容器之前拒绝；Runner 离线时分不到执行机，会长时间排队。检查和构建期间仍可能产生候选镜像、临时容器、快照或缓存，所以不据此保证本机资源没有变化，失败后以现场为准 | Docker Desktop 的 Linux 引擎就绪，`iw-runner` 能通过既定的 Docker context 访问它；本机 Runner 在线；`phase` 为 `ready`，没有维护标记和待恢复的配置发布，当前版本的可信快照可用；`postgres`、`neo4j`、`milvus`、`attu` 四个基础服务和 `metaweave`、`nl2sql` 两个后端在运行并通过预检，两个后端容器的实际镜像是 `current` 清单记录的镜像（doc 17） |
 | **推荐** | 七个项目容器都健康运行，站点返回 200，没有未结束的运行 |
 
 - 镜像是构建产物，没有"启动"一说。`frontend` 没在运行不是普通新版本发布的硬性前提，发布会按目标版本保留或启动它。
+- **doc 17 起按构建输入摘要决定构建范围**（[doc 17](../docs/17_容器构建缓存与按服务发布设计.md)）：与 `current` 的摘要相同的应用沿用它的镜像，只构建有变化的应用；替换范围按镜像和后端配置的变化决定，都不变时不替换容器。按 doc 16 登记的旧快照没有摘要，第一次发布会构建三个应用。普通应用发布不处理基础服务的 Compose 定义、共享资源和挂载文件变化：这类改动会被拒绝，须走单独授权的维护流程。
 - **发布会读取开发工作区的配置（doc 16 起）。** Runner 的 `.env` 提供 `INSIGHTWEAVE_DEV_PROJECT_ROOT` 和 `INSIGHTWEAVE_ENV_SYNC_PYTHON`；发布时读取开发工作区的 `metaweave/.env`、`nl2sql/.env`（生成两个后端的正式 env）和 `frontend/.env.docker.local`（两个 API 地址作为构建参数进入前端镜像）。合并前只核对这些文件对 `iw-runner` 可读：`sudo -u iw-runner test -r <文件>`。需要确认某个取值时只读那一个字段。读不到时发布会在构建之前停止，不替换容器。详见部署手册「修改配置」。
 - 其他项目的停止容器不需要启动。
 - 只启动 Docker Desktop 不会让发布脚本恢复整套已停止的服务。容器没有自己起来时先报告，由维护者决定怎么恢复；自动启动设置不是必须开启的功能。
@@ -353,7 +354,11 @@ sudo -u iw-runner python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); p
 # 期望：ready  <release_id>  <上一个版本>。其中 <release_id> = <来源提交前12位>-d<私有运行ID>-<attempt>
 
 sudo -u iw-runner docker --context default ps --filter label=com.docker.compose.project=insightweave-local --format '{{.Names}}\t{{.Image}}\t{{.Status}}'
-# 期望：frontend、metaweave、nl2sql 的镜像标签是 insightweave/<应用>:<release_id>，状态 healthy
+# 期望：三个应用容器 healthy。镜像引用以本次发布的清单为准：新构建的标签是 insightweave/<应用>:<release_id>，
+#       复用的镜像沿用较早发布的标签（doc 17），不为换标签而重建容器
+
+sudo -u iw-runner python3 -c 'import json,sys; [print(a, e["image"]) for a, e in json.load(open(sys.argv[1]))["applications"].items()]' $D/releases/<release_id>/manifest.json
+# 期望：三行就是上面三个应用容器实际运行的镜像引用；source_sha 见下一条
 
 sudo -u iw-runner python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("source_sha"))' $D/releases/<release_id>/manifest.json
 # 期望：等于合并提交
@@ -383,6 +388,8 @@ doc 16 起 `deployment.json` 还可能有 `pending_config_release_id`：非空�
 | release 失败、取消或中断 | 私有运行的 release job；本机的 `deployment.json` 和容器 | 可能停在部署中途。现场可能已经变了，也可能没动 | 先看现场的 `phase`、维护标记、容器和站点。`ready` 且来源仍有效时可以重跑；`deploying` 或 `recovery_required` 时按部署手册的恢复程序处理，需要维护者授权 |
 | finalize 失败 | finalize job 的断言 | 本次运行没有被授权，或 release 没有输出 `deployed` | 不代表一定没有部署。按上一行核对现场，不自动补账 |
 | release 中断后 `pending_config_release_id` 非空 | `deployment.json` | 更新正式配置时被打断（doc 16） | 需要维护者授权：核实后执行 `deploy.sh rollback <current>`，它先恢复配置备份，再恢复当前版本。不手工删除被引用的 `.pending/` 目录 |
+| release 日志出现 `Compose 定义比较未通过` | 私有运行的 release 日志；现场 `ready`、`current` 未变、容器未动 | 候选改了基础服务的 Compose 定义、服务集合、共享资源或挂载文件，普通应用发布不处理（doc 17） | 发布保留原 `current`，重跑会遇到同一差异。误合并时提纠正 PR，把这些输入恢复成 `current` 快照的内容，保留可独立发布的应用改动；确实要改基础服务时走单独授权的维护方案 |
+| release 日志提示候选已过期，或提示执行 `rollback <current>` | 私有运行的 release 日志；现场 | 构建期间 `current` 被其他发布或回退改动；或两个后端运行的不是 `current` 清单记录的镜像（doc 17） | 前者以新基线重新发布；后者需要维护者授权，按第 8 节执行 `rollback <current>` 恢复后再发布。两种情况都没有创建候选快照，也没有排空 |
 | 源码检出、依赖下载或来源复核的网络故障：`early EOF`、下载超时、TLS 错误，或不是限流的 `VERIFY_UNAVAILABLE` | 该次 attempt 日志里的第一处失败 | Runner 访问 GitHub、Docker 构建环境或 GitHub API 的线路不稳定 | 按部署手册「网络故障排查与重跑」分别探测三条路径。确认旧运行已结束、现场 `ready`，与维护者协调后完整重跑私有部署一次；不连续盲重跑 |
 
 ### 6.1 核实通知是否已被受理
@@ -429,9 +436,9 @@ gh run view <候选的私有运行ID> --repo $PRIV --log | grep -E 'SOURCE_SHA:|
 | 要做的事 | 顺序与切换条件 | 依据 |
 | --- | --- | --- |
 | 暂停自动发布 | 停用通知工作流，读回 `disabled_manually` → 按第 4 节的方法查公开仓的通知和私有仓的部署里有没有未结束的运行，排队中的也算 → 已经发出的请求要等它正常收尾，停用不会取消正在执行的部署 → 然后才能开始维护 | [部署手册](README.md)的"追踪、重试与暂停"；doc 15 §8.5 |
-| 手动回退 | 先暂停自动发布 → 按运维说明，把回退工具检出固定到**操作开始时** current 的来源提交并核对 → 用那份工具里的 `deploy.sh rollback` 回退，目标只能是 current 或 previous → 核对现场 | [部署手册](README.md)的"手动发布/回退"；doc 15 §8.4；本机 `/home/iw-runner/insightweave-ops/README.md` |
+| 手动回退 | 先暂停自动发布 → 按运维说明，把回退工具检出固定到本机运维 README 记录的、已核验且支持 doc 17 的工具提交并核对（doc 17 起不再取 current 的来源提交：旧工具会拒绝带复用标签的快照）→ 用那份工具里的 `deploy.sh rollback` 回退，目标只能是 current 或 previous → 核对现场 | [部署手册](README.md)的"手动发布/回退"；doc 15 §8.4；doc 17 §4.2；本机 `/home/iw-runner/insightweave-ops/README.md` |
 | 恢复自动发布 | 确认维护已经结束、现场是 `ready`、main 没有变，按第 4 节的方法确认没有未结束的运行，也没有未决的发送 → 启用通知，读回 `active` → 需要发布时，重跑 main 的来源 CI，或合并修复 PR | doc 15 §8.5 |
-| 修改运行配置 | doc 16 起，运行目录里的 `config/*.env` 由每次发布从开发工作区的 `.env` 和 `config/overrides/` 生成，不要手工编辑。改了开发 `.env`、覆盖文件或 `frontend/.env.docker.local` 之后，后端容器或前端镜像要重新构建才生效：经授权按手册里只改配置时的发布重跑私有部署，或者随下一次代码发布。只改配置也会重新构建，不升级代码 | [部署手册](README.md)的"修改配置" |
+| 修改运行配置 | doc 16 起，运行目录里的 `config/*.env` 由每次发布从开发工作区的 `.env` 和 `config/overrides/` 生成，不要手工编辑。改了开发 `.env`、覆盖文件或 `frontend/.env.docker.local` 之后：后端容器要重新创建才生效（doc 17 起不重新构建镜像，只替换配置有变化的后端；改的是前端两个地址时重建前端镜像）。经授权按手册里只改配置时的发布重跑私有部署，或者随下一次代码发布。只改配置不会升级代码 | [部署手册](README.md)的"修改配置" |
 
 - 回退之后默认保持通知停用，由维护者决定何时恢复。暂停期间完成的 CI 不保证补发。
 - 现场是 `deploying`、`recovery_required` 或状态不明时，先核实再处理。不删除数据卷，不强行放开维护状态。
