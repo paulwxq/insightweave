@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # deploy.sh —— 本地发布编排（doc 13 §6/§7/§8.1；任务 4；后端 env 随发布同步见 doc 16 §3；
-#              按服务决定替换范围见 doc 17 §3.3、§4.2）
+#              七服务按变更替换与恢复见 Doc 17.1 §3.1–§3.3）
 # 用法：
 #   deploy.sh bootstrap <release_id>   首次安装/重试（§6）
 #   deploy.sh release   <release_id>   日常发布（§7.1/§7.4）；必须提供 CANDIDATE_APP_CONFIG_DIR，
 #                                      且 release_id 不能是当前 current（doc 16 §3.1）。只替换镜像或
-#                                      配置有变化的应用；都不变时不进入维护，只做只读验收
-#   deploy.sh rollback  <release_id>   仅 current/previous（§7.3.1）；按目标快照重建三个应用
+#                                      配置有变化的服务；都不变时不进入维护，只做只读验收
+#   deploy.sh rollback  <release_id>   仅 current/previous；按快照差异或 started_services 恢复
+#   deploy.sh handoff   <数据库>       单个数据库手工恢复后，原子登记剩余消费者恢复工作
 # 仅在本机执行；与 GitHub Actions 调同一脚本。测试经 DOCKER_BIN/CURL_BIN/
 # PYTHON_BIN/COMPOSE_FILE/DEPLOY_ROOT 注入替身。
 set -euo pipefail
@@ -20,6 +21,14 @@ DOCKER_BIN="${DOCKER_BIN:-docker --context default}"
 CURL_BIN="${CURL_BIN:-curl}"
 PYTHON_BIN="${PYTHON_BIN:-${INSIGHTWEAVE_CI_PYTHON:-python3}}"
 BACKENDS="metaweave nl2sql"
+DATABASES="postgres milvus neo4j"
+SERVICES="postgres milvus neo4j attu metaweave nl2sql frontend"
+# doc 17.1 §3.2：数据库、消费者、实测镜像 ID、healthy 后等待秒数、首读时限、读取入口。
+# 没有匹配行的直接消费者一律联动重建；镜像 ID 不匹配时也不能保留。
+RETENTION_RULES='postgres|metaweave|sha256:c0b4a6d0a296ef3be4f00cc784dc21f5ad9d8567d2f030d2f345300d3e06f91c|3|30|mw-pg
+neo4j|nl2sql|sha256:2796cffcfb93644be9fe2ff62d93c9247b37db7eb8eaaab5e25d72b69583fa6e|13|60|n2-neo4j
+milvus|nl2sql|sha256:2796cffcfb93644be9fe2ff62d93c9247b37db7eb8eaaab5e25d72b69583fa6e|3|60|n2-milvus
+milvus|attu|sha256:709bb38bf5cb5a5be0dbb372c7ad9792bebd6251ff957c31ac7b5d25ce76c5b4|3|60|attu-milvus'
 # doc 16：正式配置是部署根目录 config/ 里的两份文件；本脚本的 Compose 调用、受保护变量比较、
 # 正式文件的更新与恢复共用这一组路径（见 use_formal_app_config），不取 deploy.env 或调用方环境里的取值。
 # release 只在目标配置预检、创建候选容器和验收时临时切到候选配置。
@@ -32,6 +41,16 @@ RELEASES_DIR="$DEPLOY_ROOT/releases"; CONTROL_DIR="$DEPLOY_ROOT/control"
 LOCK_FILE="$STATE_DIR/.lock"
 LOG_DIR="$DEPLOY_ROOT/logs"
 OPERATION_STARTED=0
+declare -a RETAINED_READS=()
+declare -A DB_HEALTHY_AFTER=()
+# 保留的 NL2SQL 只能经它自己的 readiness 证明读取，而成功的完整检查结果在进程里按数据源缓存 30 秒
+# （nl2sql/src/api/v2/readiness.py 的 FULL_CHECK_TTL_SECONDS），命中时返回原来的 checked_at，缓存不区分数据库。
+# 维护开始后只有带控制令牌的读取能触发它：首次读取以下限“排空完成”等缓存过期；同一批依次重建多个数据库时，
+# 上一次读取若 ready 会重新写这份缓存，所以之后的下限取“上一次成功读取保留 NL2SQL 的完成时点”，只等剩余的时间。
+READINESS_CACHE_SECONDS=31
+MAINTENANCE_DONE_AT=0
+NL2SQL_READ_DONE_AT=0  # 本次运行里上一次成功读取保留的 NL2SQL 的完成时点（只在内存里，不写入状态文件）
+ATTU_BASELINE_STATE=""  # prepare_retained_attu 之后为 empty 时：旧 Attu 的连接无法由列表证明，须并入本次联动
 
 log() { printf '[deploy] %s %s\n' "$(date '+%H:%M:%S')" "$*"; }
 die() { printf '[deploy] 错误：%s\n' "$*" >&2; exit 1; }
@@ -41,28 +60,37 @@ mkdir -p "$STATE_DIR" "$RELEASES_DIR" "$CONTROL_DIR" "$LOG_DIR"
 
 # ---------------------------------------------------------------- 状态（原子）
 
-state_write() {  # state_write <phase> <current> <previous> <op> [--pending <release_id>|--clear-pending]
-  local pending="keep"
+state_write() {  # state_write <phase> <current> <previous> <op> [--pending <id>|--clear-pending|--fresh-services]
+  local pending="keep" started="keep"
   case "${5-}" in
     "") ;;
     --pending) pending="set:$6" ;;
     --clear-pending) pending="clear" ;;
+    --fresh-services) started="empty" ;;
     *) die "state_write 未知参数：$5" ;;
   esac
-  $PYTHON_BIN - "$STATE_FILE" "$1" "$2" "$3" "$4" "$pending" <<'PY' || return 1
+  $PYTHON_BIN - "$STATE_FILE" "$1" "$2" "$3" "$4" "$pending" "$started" <<'PY' || return 1
 import json, os, sys, tempfile
-path, phase, current, previous, op, pending = sys.argv[1:7]
+path, phase, current, previous, op, pending, started = sys.argv[1:8]
 data = {"phase": phase, "current": current or None, "previous": previous or None,
         "last_operation": op, "updated_at": __import__("datetime").datetime.now().isoformat(timespec="seconds")}
-# doc 16：待恢复 ID 默认随每次状态更新保留，只有成功发布、成功恢复或维护者确认后才显式清除
+try:
+    with open(path, encoding="utf-8") as existing:
+        old = json.load(existing)
+except (OSError, ValueError, TypeError):
+    old = {}
 if pending == "keep":
-    try:
-        with open(path, encoding="utf-8") as existing:
-            pending = "set:" + json.load(existing)["pending_config_release_id"]
-    except (OSError, ValueError, KeyError, TypeError):
-        pending = "clear"
+    pending = "set:" + old["pending_config_release_id"] if old.get("pending_config_release_id") else "clear"
 if pending.startswith("set:"):
     data["pending_config_release_id"] = pending[4:]
+if phase != "ready":
+    if started == "empty":
+        data["started_services"] = []
+    elif isinstance(old.get("started_services"), list):
+        data["started_services"] = old["started_services"]
+    # 手工恢复后交接来的数据库：续跑时仍要核对新消费者读取它们，随服务列表一起保留，写回 ready 时一并清除
+    if isinstance(old.get("handed_over_databases"), list):
+        data["handed_over_databases"] = old["handed_over_databases"]
 d = os.path.dirname(path)
 fd, tmp = tempfile.mkstemp(dir=d)
 with os.fdopen(fd, "w") as f:
@@ -75,9 +103,40 @@ state_get() {  # state_get <field>
   $PYTHON_BIN - "$STATE_FILE" "$1" <<'PY'
 import json, sys
 try:
-    print(json.load(open(sys.argv[1]))[sys.argv[2]] or "")
+    value = json.load(open(sys.argv[1]))[sys.argv[2]]
+    print(",".join(value) if isinstance(value, list) else value or "")
 except Exception:
     print("")
+PY
+}
+
+state_has_started() {
+  $PYTHON_BIN - "$STATE_FILE" <<'PY'
+import json, sys
+try:
+    sys.exit(0 if "started_services" in json.load(open(sys.argv[1])) else 1)
+except Exception:
+    sys.exit(1)
+PY
+}
+
+services_add() {  # 每批 up 之前，在同一把外层部署锁内原子并入待恢复列表
+  [ "$#" -gt 0 ] || return 0
+  $PYTHON_BIN - "$STATE_FILE" "$@" <<'PY'
+import json, os, sys, tempfile
+path = sys.argv[1]
+data = json.load(open(path, encoding="utf-8"))
+started = data.setdefault("started_services", [])
+if not isinstance(started, list):
+    raise SystemExit("started_services 不是列表")
+for service in sys.argv[2:]:
+    if service not in started:
+        started.append(service)
+data["updated_at"] = __import__("datetime").datetime.now().isoformat(timespec="seconds")
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+with os.fdopen(fd, "w") as handle:
+    json.dump(data, handle, ensure_ascii=False, indent=1); handle.flush(); os.fsync(handle.fileno())
+os.replace(tmp, path)
 PY
 }
 
@@ -86,6 +145,7 @@ lock_run() { exec 9>"$LOCK_FILE"; flock -n 9 || die "另一发布进程持有锁
 on_exit() {  # 只收尾本次已经开始的变更，不修改预检拒绝时的成功状态
   local status=$?
   trap - EXIT
+  rm -f "$STATE_DIR/.attu-milvus-baseline.json" || log "无法清理 Attu 临时基线"
   use_formal_app_config  # doc 16 §3.3：异常收尾如需调用容器控制接口，使用正式 env 路径
   if [ "$status" -ne 0 ] && [ "$OPERATION_STARTED" = 1 ] && [ "$(state_get phase)" = deploying ]; then
     # 失败可能发生在 leave/普通冒烟之后，保留重启时可见的标记并尽力关闭存活入口。
@@ -154,20 +214,29 @@ verify_running_backends() {  # verify_running_backends <release_id>：两个后�
   fi
 }
 
-compose_diff() {  # compose_diff <current>：当前快照与候选 Compose 的规范化定义比较，输出定义有变化的三个应用
-  # 候选就是实际指定的 "$COMPOSE_FILE" 本身（可以不叫 compose.yaml，和 snapshot_release 用的是同一个文件）；
-  # 它所在的目录是项目目录，也是挂载资产的基准目录。
-  # 基础服务、服务集合、共享资源或基础服务挂载资产变化时，清单工具报错并非零退出（退出普通应用发布）
-  local out
-  out=$($PYTHON_BIN "$MANIFEST_TOOL" compose-diff --current "$RELEASES_DIR/$1" \
-    --candidate "$COMPOSE_FILE" --env-file "$ENV_FILE" --project "$PROJECT") || return 1
-  printf '%s' "${out#APPS_CHANGED=}"
+compose_diff() {  # compose_diff <current>：输出 {changed,mount_files,blocked} JSON；被禁止的变化非零退出
+  $PYTHON_BIN "$MANIFEST_TOOL" compose-diff --current "$RELEASES_DIR/$1" \
+    --candidate "$COMPOSE_FILE" --env-file "$ENV_FILE" --project "$PROJECT"
 }
 
 preflight_existing_services() {
   local rid="$1"; shift
   $PYTHON_BIN "$MANIFEST_TOOL" preflight --snapshot "$RELEASES_DIR/$rid" \
     --env-file "$ENV_FILE" --project "$PROJECT" "$@"
+}
+
+infra_check() {  # infra_check <release_id> [数据库]：应用网络上的只读检查器（复用 smoke.py）；省略数据库时三项都查
+  local rid="$1"
+  local -a only=()
+  [ -z "${2-}" ] || only=(--only "$2")
+  $PYTHON_BIN "$MANIFEST_TOOL" infra --snapshot "$RELEASES_DIR/$rid" \
+    --env-file "$ENV_FILE" --project "$PROJECT" "${only[@]}"
+}
+
+verify_mounts() {
+  local rid="$1"
+  $PYTHON_BIN "$MANIFEST_TOOL" mounts --snapshot "$RELEASES_DIR/$rid" \
+    --env-file "$ENV_FILE" --project "$PROJECT"
 }
 
 verify_current_release() {  # 同版本只读核验：镜像、开放状态和普通请求都必须成立
@@ -201,7 +270,7 @@ snapshot_release() {  # CI 身份 + 非敏感配置；全部核验后原子发�
   candidate="${CANDIDATE_MANIFEST:-$(dirname "$COMPOSE_FILE")/candidate-$rid.json}"
   $PYTHON_BIN "$MANIFEST_TOOL" snapshot --release-id "$rid" --source-sha "$source_sha" \
     --candidate "$candidate" --compose-file "$COMPOSE_FILE" --env-file "$ENV_FILE" \
-    --releases-dir "$RELEASES_DIR"
+    --project "$PROJECT" --releases-dir "$RELEASES_DIR"
 }
 
 # ---------------------------------------------------------------- 后端 env（doc 16 §3）
@@ -444,7 +513,7 @@ drain() {  # 写 marker → enter → 等 active==0；超时取消发布（不�
       active=$(printf '%s' "$line" | $PYTHON_BIN "$MANIFEST_TOOL" active) || return 1
       [ "$active" = 0 ] || ok=0
     done
-    [ "$ok" = 1 ] && { log "排空完成（${waited}s）"; return 0; }
+    [ "$ok" = 1 ] && { MAINTENANCE_DONE_AT=$(date -u +%s); log "排空完成（${waited}s）"; return 0; }
     waited=$((waited+2)); [ "$waited" -ge "$DRAIN_TIMEOUT" ] && break
     sleep 2
   done
@@ -452,8 +521,9 @@ drain() {  # 写 marker → enter → 等 active==0；超时取消发布（不�
   current=$(state_get current); previous=$(state_get previous)
   # 原先已经维护的未知现场继续保持关闭；正常发布取消后须核验旧版本才可恢复 ready。
   # （调用 drain 时一律已是正式 env，见 cmd_release、cmd_bootstrap、cmd_rollback）
-  if [ "$had_marker" = 0 ] && [ -n "$current" ] && undrain \
-     && load_release_snapshot "$current" && verify_current_release "$current"; then
+  if [ "$had_marker" = 0 ] && [ -n "$current" ] \
+     && [ -z "$(state_get started_services)" ] && [ -z "$(state_get pending_config_release_id)" ] \
+     && undrain && load_release_snapshot "$current" && verify_current_release "$current"; then
     state_write ready "$current" "$previous" "排空超时，原版本已核验恢复" || return 1
   else
     : > "$CONTROL_DIR/maintenance"
@@ -485,39 +555,227 @@ frontend_reload() {  # 保留容器时刷新代理解析（§4.1）
   compose exec -T frontend nginx -s reload >/dev/null 2>&1
 }
 
-bring_up_apps() {  # bring_up_apps <service>...：只替换显式列出的服务（doc 17 §3.3）
-  # 先切换列入集合的后端并等健康，再处理前端：列入集合则强制重建；未列入而后端有替换时保留并 reload，
-  # 刷新上游地址。正常发布传 replace 集合；失败恢复和手动回退传全部三个应用，即使前端镜像相同
-  # 也重新应用目标 Compose，这样才能恢复同镜像下的旧 env 或旧 Compose。
-  # 显式 return 1：调用侧 || ok=0 会禁用 set -e，不能依赖隐式失败（审核 P1）
+contains_service() { local wanted="$1"; shift; [[ " $* " == *" $wanted "* ]]; }
+
+direct_consumers() {
+  case "$1" in
+    postgres) printf '%s\n' metaweave nl2sql ;;
+    neo4j) printf '%s\n' metaweave nl2sql ;;
+    milvus) printf '%s\n' metaweave nl2sql attu ;;
+  esac
+}
+
+running_image_id() {
+  local cid
+  cid=$(compose ps -q "$1") || return 1
+  [ -n "$cid" ] || return 1
+  $DOCKER_BIN inspect --format '{{.Image}}' "$cid"
+}
+
+control_token() {  # 控制令牌：正式配置里的值，调试时取调用方环境
+  local token
+  token=$(grep -h '^DEPLOY_CONTROL_TOKEN=' "$DEPLOY_ROOT"/config/*.env 2>/dev/null | head -1 | cut -d= -f2-)
+  [ -n "$token" ] || token="${DEPLOY_CONTROL_TOKEN:-}"
+  printf '%s' "$token"
+}
+
+dependency_read() {  # dependency_read <数据库> <消费者> <时限秒> [healthy 后时点] [rebuilt]
+  # 消费者已重建时传 rebuilt：没有已登记的数据源就改在它的新容器里用已有的只读检查器核对目标库。
+  # 读取在消费者自己的容器里发出，不经过可能尚未启动的前端（见 dependency_read.py）。
+  local db="$1" consumer="$2" limit="$3" healthy_after="${4-}"
+  local -a rebuilt=()
+  [ "${5-}" != rebuilt ] || rebuilt=(--rebuilt)
+  DEPLOY_CONTROL_TOKEN="$(control_token)" $PYTHON_BIN "$(dirname "$BASH_SOURCE")/dependency_read.py" read \
+    --compose-file "$COMPOSE_FILE" --env-file "$ENV_FILE" --project "$PROJECT" \
+    --database "$db" --consumer "$consumer" --timeout "$limit" \
+    --healthy-after "$healthy_after" --baseline "$STATE_DIR/.attu-milvus-baseline.json" "${rebuilt[@]}"
+}
+
+prepare_attu_baseline() {
+  DEPLOY_CONTROL_TOKEN="$(control_token)" $PYTHON_BIN "$(dirname "$BASH_SOURCE")/dependency_read.py" prepare-attu \
+    --compose-file "$COMPOSE_FILE" --env-file "$ENV_FILE" --project "$PROJECT" \
+    --baseline "$STATE_DIR/.attu-milvus-baseline.json"
+}
+
+SOURCE_PROBE=""  # 进入维护前对保留的 NL2SQL 的一次探测结果：usable <数据源> / unusable <原因> / unknown
+probe_readable_source() {  # 用保留的 NL2SQL 旧进程自己的 readiness 探测它现在读不读得到两个知识库；每次计划只探测一次
+  # doc 17.1 §3.2：数据源列表里的字段只说明有过发布运行，readiness 对没有成功且当前发布记录的源会在读目标数据库
+  # 之前返回。所以保留与否只看旧进程现在的 readiness 结果，它和切换后的首次读取是同一个判定，只是不要求结果新鲜。
+  # 须直接调用（不能放在 $() 里，否则赋值留在子 shell）。
+  local answer
+  [ -n "$SOURCE_PROBE" ] || {
+    answer=$(DEPLOY_CONTROL_TOKEN="$(control_token)" $PYTHON_BIN "$(dirname "$BASH_SOURCE")/dependency_read.py" usable-source \
+      --compose-file "$COMPOSE_FILE" --env-file "$ENV_FILE" --project "$PROJECT" 2>/dev/null) || answer=unknown
+    SOURCE_PROBE="${answer:-unknown}"
+  }
+}
+
+wait_for_fresh_readiness() {  # 保留的 NL2SQL：等它进程里旧的 readiness 成功结果缓存必然过期之后再读取
+  # 实测规则的等待秒数（Neo4j 13 秒、Milvus 3 秒）不一定覆盖 30 秒的缓存；不等的话可能拿回切换之前的旧结果，
+  # 把证据不足当成依赖故障。维护开始后只有带控制令牌的读取能触发 readiness。
+  # 下限取排空完成与上一次成功读取保留 NL2SQL 的完成时点中较晚的一个：同一批依次重建 Milvus、Neo4j 时，
+  # 第二次读取若只按排空时点算，会读到第一次读取写入的缓存，它早于后一个数据库的切换。
+  # 只等剩余的时间，不在各库重复固定等待。
+  local elapsed remaining floor
+  [ "$MAINTENANCE_DONE_AT" -gt 0 ] || { log "无法确认排空完成的时点，保留的 NL2SQL 的读取无法保证新鲜"; return 1; }
+  floor="$MAINTENANCE_DONE_AT"
+  [ "$floor" -ge "$NL2SQL_READ_DONE_AT" ] || floor="$NL2SQL_READ_DONE_AT"
+  elapsed=$(( $(date -u +%s) - floor ))
+  remaining=$((READINESS_CACHE_SECONDS - elapsed))
+  [ "$remaining" -le 0 ] || { log "等待 ${remaining}s，让保留的 NL2SQL 进程里旧的 readiness 结果过期"; sleep "$remaining"; }
+}
+
+no_readable_source() {  # 保留的 NL2SQL 现在经 readiness 读不到知识库（或探测本身失败）：保留它就无法证明能读取
+  probe_readable_source
+  case "$SOURCE_PROBE" in usable\ *) return 1 ;; esac
+  return 0
+}
+
+plan_consumer_links() {  # plan_consumer_links <replace 数组名>；维护前确定联动范围与保留读取
+  local -n selected=$1
+  local db consumer image rule_db rule_consumer rule_image wait limit entry actual found
+  RETAINED_READS=()
+  SOURCE_PROBE=""
+  for db in $DATABASES; do
+    contains_service "$db" "${selected[@]}" || continue
+    while read -r consumer; do
+      [ -n "$consumer" ] || continue
+      contains_service "$consumer" "${selected[@]}" && continue
+      found=0
+      while IFS='|' read -r rule_db rule_consumer rule_image wait limit entry; do
+        [ "$rule_db" = "$db" ] && [ "$rule_consumer" = "$consumer" ] || continue
+        actual=$(running_image_id "$consumer" 2>/dev/null || true)
+        if [ "$actual" != "$rule_image" ]; then
+          selected+=("$consumer")
+          log "计划 $consumer：联动重建；$db 保留规则的镜像 ID 不匹配（实际 ${actual:-缺失}）"
+        elif [ "$consumer" = nl2sql ] && no_readable_source; then
+          # doc 17.1 §3.2：NL2SQL 的首读走它自己的 readiness。进入维护前已经用同一个判定探测过：
+          # 旧进程现在读不到知识库（没有已登记的数据源、源停用、只有失败的发布记录、目标数据库现在读不到，
+          # 或探测本身失败），保留它就无法证明能读取。保守地联动重建，重建后在新容器里核对目标库。
+          selected+=("$consumer")
+          log "计划 $consumer：联动重建；保留的 $consumer 现在经 readiness 读不到知识库（${SOURCE_PROBE}），无法证明它能读取，重建后在新容器内核对 $db"
+        else
+          RETAINED_READS+=("$db|$consumer|$wait|$limit|$entry|$rule_image")
+          log "计划 $consumer：在 $db 重建后保留，healthy 后等待 ${wait}s，首读时限 ${limit}s（$entry）"
+        fi
+        found=1
+        break
+      done <<< "$RETENTION_RULES"
+      if [ "$found" = 0 ]; then
+        selected+=("$consumer")
+        log "计划 $consumer：联动重建；没有 $db / $consumer 的适用首读实测"
+      fi
+    done < <(direct_consumers "$db")
+  done
+}
+
+prepare_retained_attu() {  # 为计划保留的 Attu 采集基线；结果记在 ATTU_BASELINE_STATE（empty 或 nonempty）
+  local row consumer
+  ATTU_BASELINE_STATE=""
+  for row in "${RETAINED_READS[@]}"; do
+    IFS='|' read -r _ consumer _ _ _ _ <<< "$row"
+    [ "$consumer" = attu ] || continue
+    ATTU_BASELINE_STATE=$(prepare_attu_baseline) || return 1
+    return 0
+  done
+  return 0
+}
+
+link_attu_when_baseline_empty() {  # link_attu_when_baseline_empty <replace 数组名>：空基线证明不了旧 Attu 的连接，把它并入本次联动
+  # doc 17.1 §3.2：Attu 对未知的 clientId 也返回空列表，空基线无法证明保留的旧连接仍读取目标库。
+  # 在写 deploying 之前更新最终计划和日志；重建后的 Attu 重新建立连接，正常的空集合列表可以通过。
+  local -n target=$1
+  local row consumer
+  local -a kept=()
+  [ "$ATTU_BASELINE_STATE" = empty ] || return 0
+  contains_service attu "${target[@]}" || target+=(attu)
+  for row in "${RETAINED_READS[@]}"; do
+    IFS='|' read -r _ consumer _ _ _ _ <<< "$row"
+    [ "$consumer" = attu ] || kept+=("$row")
+  done
+  RETAINED_READS=("${kept[@]}")
+  log "计划 attu：联动重建；Attu 基线是空列表，无法证明保留的旧连接仍读取目标库，重建后重新建立连接"
+  log "最终替换范围：${target[*]}"
+}
+
+up_batch() {
+  services_add "$@" || return 1
+  compose up -d --no-deps --no-build --pull never --force-recreate "$@" >/dev/null
+}
+
+bring_up_database() {
+  local svc="$1" target old timeout
+  target=$($PYTHON_BIN "$MANIFEST_TOOL" stop-timeout --compose-file "$COMPOSE_FILE" \
+    --env-file "$ENV_FILE" --project "$PROJECT" --service "$svc") || return 1
+  local -a timeout_args=()
+  if [ -n "$target" ]; then
+    old=$($DOCKER_BIN inspect --format '{{.Config.StopTimeout}}' "$(compose ps --all -q "$svc")" 2>/dev/null || printf '1')
+    [[ "$old" =~ ^[0-9]+$ ]] || old=1
+    timeout=$((target > old ? target : old))
+    timeout_args=(--timeout "$timeout")
+  fi
+  services_add "$svc" || return 1
+  compose up -d --no-deps --no-build --pull never --force-recreate \
+    "${timeout_args[@]}" "$svc" >/dev/null || return 1
+  wait_healthy "$svc" || return 1
+  DB_HEALTHY_AFTER["$svc"]=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+}
+
+validate_database() {
+  local rid="$1" db="$2" row consumer wait limit entry image
+  infra_check "$rid" || return 1
+  for row in "${RETAINED_READS[@]}"; do
+    IFS='|' read -r _ consumer wait limit entry image <<< "$row"
+    [[ "$row" == "$db|"* ]] || continue
+    sleep "$wait"
+    if [ "$consumer" = nl2sql ]; then
+      wait_for_fresh_readiness || return 1
+      dependency_read "$db" "$consumer" "$limit" "${DB_HEALTHY_AFTER[$db]}" || {
+        log "$db / $consumer 首次依赖读取失败（镜像 $image，入口 $entry）"
+        return 1
+      }
+      # 这次读取若 ready，结果会被进程重新缓存 30 秒：后面再读保留的 NL2SQL，要等到它过期
+      NL2SQL_READ_DONE_AT=$(date -u +%s)
+    elif ! dependency_read "$db" "$consumer" "$limit" "${DB_HEALTHY_AFTER[$db]}"; then
+      log "$db / $consumer 首次依赖读取失败（镜像 $image，入口 $entry）"
+      return 1
+    fi
+  done
+}
+
+bring_up_services() {  # bring_up_services <目标 release_id> <服务...>
+  local rid="$1"; shift
   local svc frontend_replace=0 backend_replaced=0
   local -a backends=()
+  for svc in $DATABASES; do
+    if contains_service "$svc" "$@"; then
+      bring_up_database "$svc" || return 1
+      validate_database "$rid" "$svc" || return 1
+    fi
+  done
   for svc in "$@"; do
     case "$svc" in
-      metaweave|nl2sql) backends+=("$svc") ;;
+      metaweave|nl2sql|attu|postgres|milvus|neo4j) ;;
       frontend) frontend_replace=1 ;;
-      *) log "未知的应用服务：$svc"; return 1 ;;
+      *) log "未知服务：$svc"; return 1 ;;
     esac
   done
+  for svc in metaweave nl2sql attu; do
+    contains_service "$svc" "$@" && backends+=("$svc")
+  done
   if [ "${#backends[@]}" -gt 0 ]; then
-    if ! compose up -d --no-deps --force-recreate "${backends[@]}" >/dev/null; then
-      log "后端容器替换命令失败"
-      return 1
-    fi
+    up_batch "${backends[@]}" || return 1
     wait_healthy "${backends[@]}" || return 1
-    backend_replaced=1
+    [[ " ${backends[*]} " == *attu* && " ${backends[*]} " != *metaweave* && " ${backends[*]} " != *nl2sql* ]] || backend_replaced=1
   fi
   if [ "$frontend_replace" = 1 ]; then
-    compose up -d --no-deps --force-recreate frontend >/dev/null || return 1
+    up_batch frontend || return 1
   elif [ "$backend_replaced" = 1 ]; then
-    if ! frontend_reload; then
-      log "frontend 保留但 nginx reload 失败"
-      return 1
-    fi
-    log "frontend 容器保留（镜像匹配），已 nginx reload"
+    frontend_reload || return 1
+    log "frontend 容器保留，已 nginx reload"
   fi
   wait_healthy frontend || return 1
-  return 0
+  verify_mounts "$rid" || return 1
 }
 
 wait_healthy() {
@@ -550,8 +808,9 @@ apps_smoke() {  # apps_smoke <public|maintenance>
 # ---------------------------------------------------------------- bootstrap（§6）
 
 prepare_neo4j_plugin() {  # prepare_neo4j_plugin <已核验的 release_id> [prepare|check]
-  local rid="$1" mode="${2:-prepare}" img cid running mounted
-  local vol="insightweave-local_neo4j-plugins"  # 与 Compose external name 一致
+  local rid="$1" mode="${2:-prepare}" img cid running mounted vol
+  vol=$($PYTHON_BIN "$MANIFEST_TOOL" plugin-volume --compose-file "$COMPOSE_FILE" \
+    --env-file "$ENV_FILE" --project "$PROJECT") || return 1
   local mount="type=volume,source=$vol,target=/plugins,volume-nocopy"
   local -a user_args=()
   # 快照已与当前 Compose/env 对齐，避免再次手工解析带引号或被环境覆盖的 env 值。
@@ -683,34 +942,129 @@ release_without_replacement() {  # release_without_replacement <release_id> <cur
   return 0
 }
 
+validate_rebuilt_reads() {  # validate_rebuilt_reads <本轮重建的服务...>；也覆盖手工恢复后交接来的数据库
+  # 消费者在本次切换中都已重建：读取由新进程发出，在开放入口之前完成。
+  local db consumer handed
+  handed="$(state_get handed_over_databases)"; handed="${handed//,/ }"
+  for db in $DATABASES; do
+    contains_service "$db" "$@" || contains_service "$db" $handed || continue
+    while read -r consumer; do
+      [ -n "$consumer" ] || continue
+      contains_service "$consumer" "$@" || continue
+      case "$db/$consumer" in
+        milvus/attu) prepare_attu_baseline || return 1 ;;
+      esac
+      dependency_read "$db" "$consumer" 60 "${DB_HEALTHY_AFTER[$db]}" rebuilt || return 1
+    done < <(direct_consumers "$db")
+  done
+}
+
+recovery_services() {
+  local started="$1" svc consumer
+  local -a selected=()
+  IFS=',' read -r -a started_array <<< "$started"
+  for svc in "${started_array[@]}"; do
+    [ -n "$svc" ] || continue
+    contains_service "$svc" "${selected[@]}" || selected+=("$svc")
+    case "$svc" in
+      postgres|neo4j|milvus)
+        while read -r consumer; do
+          [ -n "$consumer" ] || continue
+          contains_service "$consumer" "${selected[@]}" || selected+=("$consumer")
+        done < <(direct_consumers "$svc")
+        ;;
+    esac
+  done
+  printf '%s\n' "${selected[@]}"
+}
+
+drifted_apps() {  # drifted_apps <release_id>：运行身份与该快照不符、缺失或无法确认的应用
+  # 复用清单工具的按服务核验，与发布前的运行身份检查是同一套判断，不在脚本里另写一份
+  local app
+  for app in metaweave nl2sql frontend; do
+    verify_running_images "$1" --only "$app" || printf '%s\n' "$app"
+  done
+}
+
+recover_current() {  # recover_current <current> <previous> <operation> [返回码] [验收失败时并入恢复列表的服务...]
+  local current="$1" previous="$2" operation="$3" started handed db
+  local -a selected=()
+  log "$operation 失败：按 current=$current 恢复"
+  use_formal_app_config
+  drain || return 1
+  precheck_ports || return 1
+  started=$(state_get started_services)
+  mapfile -t selected < <(recovery_services "$started")
+  local -a skip=()
+  for selected_service in "${selected[@]}"; do
+    case "$selected_service" in postgres|neo4j|milvus|attu) skip+=("$selected_service") ;; esac
+  done
+  if [ "${#skip[@]}" -gt 0 ]; then
+    local skip_csv
+    skip_csv=$(IFS=,; printf '%s' "${skip[*]}")
+    preflight_existing_services "$current" --allow-missing-backends \
+      --skip-services "$skip_csv" || return 1
+  else
+    preflight_existing_services "$current" --allow-missing-backends || return 1
+  fi
+  load_release_snapshot "$current" || return 1
+  RETAINED_READS=()
+  # 手工恢复后交接来的数据库早已健康，不在本轮重建：以此刻作为新消费者读取它们的时间下限，
+  # readiness 的 checked_at 不得早于这些消费者重建之前（doc 17.1 §3.3）。
+  handed="$(state_get handed_over_databases)"
+  for db in ${handed//,/ }; do DB_HEALTHY_AFTER["$db"]=$(date -u '+%Y-%m-%dT%H:%M:%SZ'); done
+  if [ "${#selected[@]}" -gt 0 ]; then
+    if contains_service neo4j "${selected[@]}"; then
+      prepare_neo4j_plugin "$current" check || return 1
+    fi
+    bring_up_services "$current" "${selected[@]}" || return 1
+    validate_rebuilt_reads "${selected[@]}" || return 1
+  fi
+  if ! apps_smoke maintenance || ! undrain || ! apps_smoke public; then
+    # doc 17.1 §3.3：第 5 个参数起是调用方给出的“验收失败时并入恢复列表的服务”，只有按运行身份限定的窄范围恢复会给出。
+    # 维护冒烟、解除维护或普通冒烟失败定位不到具体服务，故障就不只在身份漂移的应用上：仍在同一把部署锁内把这些服务
+    # 原子并入 started_services，下一次 rollback current 照此恢复；版本引用、待恢复的正式 env 引用和维护状态不变。
+    if [ "$#" -gt 4 ]; then
+      log "验收未通过，故障不只在按身份选中的应用上：把 ${*:5} 并入恢复列表，再次执行 rollback $current"
+      services_add "${@:5}" || log "无法扩大恢复列表，请人工核对 $STATE_FILE"
+    fi
+    return 1
+  fi
+  verify_running_images "$current" || return 1
+  state_write ready "$current" "$previous" "$operation 失败已恢复" --clear-pending || return 1
+  cleanup_candidate_app_config
+  rm -f "$STATE_DIR/.attu-milvus-baseline.json"
+  log "原版本已恢复：current=$current"
+  return "${4:-1}"
+}
+
 cmd_release() {
-  local rid="$1" phase current previous changes="" config_changed=0 replace_all=0
-  local candidate_plan="" app_compose_changes="" svc app action image frontend_target="" frontend_state
+  local rid="$1" phase current previous changes="" config_changed=0
+  local candidate_plan="" diff="" svc app action image frontend_target="" frontend_state reason
   local -a replace=() plan=()
   local -A config_change=()
   phase=$(state_get phase); current=$(state_get current); previous=$(state_get previous)
   [ "$phase" = ready ] || die "release 只接受 ready 现场（当前：${phase:-无状态}）"
-  # doc 16 §3.1：应用新配置必须用新的 release_id；同版本只读核验走 bootstrap/rollback
-  [ "$current" != "$rid" ] \
-    || die "release $rid 与当前 current 相同：应用新配置必须使用新的 release_id（doc 16 §3.1）"
+  [ "$current" != "$rid" ] || die "release $rid 与当前 current 相同：应用新配置必须使用新的 release_id"
   [ ! -e "$CONTROL_DIR/maintenance" ] || die "存在维护标记：先恢复（rollback）"
-  [ -z "$(state_get pending_config_release_id)" ] \
-    || die "有待恢复的配置发布（pending_config_release_id 非空）：先执行 rollback $current（doc 16 §3.3）"
+  [ -z "$(state_get pending_config_release_id)" ] || die "有待恢复的配置发布（pending_config_release_id 非空）：先执行 rollback $current"
   check_candidate_app_config "$rid"
-  # 在变更前确认旧版本具备可用快照，不猜测旧格式里缺失的信息。
   check_release_snapshot "$current" || return 1
-  # doc 17 §3.3：以下三项都在创建候选快照之前、锁内完成，被拒时现场和版本引用都不变。
-  # 候选须基于现场的 current，复用的镜像等于 current 清单；两个后端须以 current 的镜像在运行。
   candidate_plan=$(check_candidate "$rid" "$current") || return 1
   verify_running_backends "$current" || return 1
-  # 基础服务的定义、服务集合、共享资源或挂载资产变化时退出普通应用发布；
-  # 只有应用定义变化时保守地重建三个应用。
-  app_compose_changes=$(compose_diff "$current") || return 1
-  [ -z "$app_compose_changes" ] \
-    || { replace_all=1; log "应用的 Compose 定义变化（$app_compose_changes）：重建三个应用"; }
+  diff=$(compose_diff "$current") || return 1
+  while IFS=$'\t' read -r svc reason; do
+    [ -n "$svc" ] || continue
+    replace+=("$svc")
+    plan+=("$svc：Compose 或挂载文件变化（$reason）")
+  done < <(DIFF_JSON="$diff" $PYTHON_BIN - <<'PY'
+import json, os
+for service, reasons in json.loads(os.environ["DIFF_JSON"])["changed"].items():
+    print(service + "\t" + "；".join(reasons))
+PY
+  )
   snapshot_release "$rid" || return 1
   load_release_snapshot "$rid" || return 1
-  # doc 16：当前快照和候选快照都必须按 raw 读取后端 env，否则正式配置会被错误解析
   check_raw_env_format "$RELEASES_DIR/$current/compose.yaml" || return 1
   check_raw_env_format "$RELEASES_DIR/$rid/compose.yaml" || return 1
   compare_protected_app_config || return 1
@@ -721,15 +1075,12 @@ cmd_release() {
     changes+="$svc：${config_change[$svc]}"$'\n'
     [ "${config_change[$svc]}" = 无变化 ] || config_changed=1
   done
-  # doc 17 §3.3：replace 集合。镜像引用或 image ID 变化的应用（本次构建）、候选 raw env 有变化
-  # 的后端都要替换；前端没列入时按运行身份决定保留，还是补启动/替换。
-  [ "$replace_all" = 0 ] || replace=(metaweave nl2sql frontend)
   while IFS=$'\t' read -r app action image; do
     [ -n "$app" ] || continue
     [ "$app" != frontend ] || frontend_target="$image"
     if [ "$action" = build ]; then
       plan+=("$app：镜像变化（$image）")
-      if [ "$replace_all" = 0 ]; then replace+=("$app"); fi
+      contains_service "$app" "${replace[@]}" || replace+=("$app")
     else
       plan+=("$app：复用镜像 $image")
     fi
@@ -737,12 +1088,11 @@ cmd_release() {
   [ -n "$frontend_target" ] || { log "候选清单没有 frontend 的计划"; return 1; }
   for svc in $BACKENDS; do
     [ "${config_change[$svc]}" = 无变化 ] || plan+=("$svc：配置变化（${config_change[$svc]}）")
-    if [ "${config_change[$svc]}" != 无变化 ] && [ "$replace_all" = 0 ] \
-       && [[ " ${replace[*]-} " != *" $svc "* ]]; then
+    if [ "${config_change[$svc]}" != 无变化 ] && ! contains_service "$svc" "${replace[@]}"; then
       replace+=("$svc")
     fi
   done
-  if [ "$replace_all" = 0 ] && [[ " ${replace[*]-} " != *" frontend "* ]]; then
+  if ! contains_service frontend "${replace[@]}"; then
     frontend_state=0
     frontend_image_state "$frontend_target" || frontend_state=$?
     [ "$frontend_state" != 2 ] || { log "无法确认 frontend 的运行状态或镜像身份，停止发布"; return 1; }
@@ -755,35 +1105,37 @@ cmd_release() {
   fi
   local entry
   for entry in "${plan[@]}"; do log "计划 $entry"; done
-  use_candidate_app_config  # 目标配置预检、创建候选容器和验收使用候选配置
+  use_candidate_app_config
   precheck_ports || return 1
   preflight_existing_services "$rid" || return 1
+  plan_consumer_links replace || return 1
   if [ "${#replace[@]}" -eq 0 ]; then
     release_without_replacement "$rid" "$current" "$previous" || return 1
     return 0
   fi
   log "替换范围：${replace[*]}"
-  # doc 16 §3.2 第 3 步：排空旧容器使用正式配置。旧容器是用当前快照和正式 env 创建的，
-  # 所以先切回当前快照和正式配置排空；排空后再载入候选快照、切到候选配置重建。
+  if contains_service neo4j "${replace[@]}"; then
+    prepare_neo4j_plugin "$rid" check || return 1
+  fi
+  # 切回 current 快照的加载也会拒绝发布，是采集 Attu 基线之前的最后一道核验；此后才做带副作用的采集，再开始变更
   load_release_snapshot "$current" || return 1
   use_formal_app_config
-  state_write deploying "$current" "$previous" "release $rid"
+  prepare_retained_attu || return 1
+  link_attu_when_baseline_empty replace || return 1
+  state_write deploying "$current" "$previous" "release $rid" --fresh-services
   local ok=1
-  drain
+  drain || return 1
   load_release_snapshot "$rid" || return 1
   use_candidate_app_config
-  bring_up_apps "${replace[@]}" || ok=0
+  bring_up_services "$rid" "${replace[@]}" || ok=0
+  if [ "$ok" = 1 ]; then validate_rebuilt_reads "${replace[@]}" || ok=0; fi
   if [ "$ok" = 1 ]; then
     apps_smoke maintenance || ok=0
     if [ "$ok" = 1 ]; then
       if undrain; then apps_smoke public || ok=0; else ok=0; fi
     fi
     if [ "$ok" = 1 ]; then verify_running_images "$rid" || ok=0; fi
-    # 两个后端的配置都没有变化时不改写正式文件，也就不登记待恢复 ID
     if [ "$ok" = 1 ] && [ "$config_changed" = 1 ] && ! promote_app_config "$rid"; then
-      # doc 16 §3.3 可处理的错误。登记待恢复 ID 成功之后正式文件才开始被替换，所以以状态里的登记为准：
-      # 已登记则先从登记的备份恢复两份正式文件；未登记则正式文件尚未改动，不需要恢复。
-      # 两种情况都走下面的原版本自动恢复。
       if [ "$(state_get pending_config_release_id)" = "$rid" ]; then
         log "更新正式配置失败：从登记的备份恢复两份正式文件"
         replace_formal_app_config "$CANDIDATE_APP_CONFIG_DIR/previous" || return 1
@@ -795,29 +1147,11 @@ cmd_release() {
     fi
   fi
   if [ "$ok" = 0 ]; then
-    log "发布失败：恢复 current=$current（§7.4）"
-    # 候选可能已经开放过入口；先重新关闭并排空，再做恢复预检。恢复分支一律使用正式 env。
-    use_formal_app_config
-    drain
-    if [ -n "$current" ]; then
-      precheck_ports || return 1
-      preflight_existing_services "$current" --allow-missing-backends || return 1
-      load_release_snapshot "$current" || return 1
-      # 恢复时三个应用都强制重建：同镜像下也要把 env 和 Compose 恢复成 current 的（doc 17 §4.2）
-      bring_up_apps metaweave nl2sql frontend
-      apps_smoke maintenance
-      undrain; apps_smoke public
-      verify_running_images "$current" || return 1
-      state_write ready "$current" "$previous" "release $rid 失败已回退" --clear-pending
-      cleanup_candidate_app_config
-      die "原发布失败（已恢复 $current）"
-    fi
-    state_write recovery_required "" "" "release $rid 失败且无旧版本"
-    die "首次安装失败：无旧版本可退（§7.4）"
+    recover_current "$current" "$previous" "release $rid" || return 1
   fi
-  # 新 current、ready 与清除待恢复 ID 写入同一次状态更新（doc 16 §3.2 第 4 步）
   state_write ready "$rid" "$current" "release $rid" --clear-pending
   cleanup_candidate_app_config
+  rm -f "$STATE_DIR/.attu-milvus-baseline.json"
   while IFS= read -r line; do [ -n "$line" ] && log "配置变更 $line"; done <<< "$changes"
   log "发布完成：current=$rid previous=$current"
 }
@@ -825,48 +1159,188 @@ cmd_release() {
 # ---------------------------------------------------------------- rollback（§7.3.1）
 
 cmd_rollback() {
-  local rid="$1" phase current previous pending
+  local rid="$1" phase current previous pending started diff="" svc reason app image frontend_target="" frontend_state
+  local -a replace=() drifted=()
   phase=$(state_get phase); current=$(state_get current); previous=$(state_get previous)
   [ "$rid" = "$current" ] || { [ -n "$previous" ] && [ "$rid" = "$previous" ]; } \
     || die "rollback 目标必须是 current($current) 或 previous($previous)（§7.3.1）"
-  if ! load_release_snapshot "$rid"; then
-    if [ "$rid" = "$current" ]; then
-      state_write recovery_required "$current" "$previous" "rollback $rid 快照核验失败"
-    fi
-    return 1
+  if [ "$rid" != "$current" ] && state_has_started; then
+    die "存在 started_services：先执行 rollback $current 恢复原当前版本，再回退 previous"
   fi
-  if [ "$phase" = ready ] && [ "$rid" = "$current" ]; then
-    if verify_current_release "$rid"; then
-      log "rollback 同版本核验通过，引用不变"; return 0
-    fi
-    state_write recovery_required "$current" "$previous" "rollback $rid 现场不符，准备恢复"
-    log "同版本现场不符，按目标快照实际恢复 $rid"
-  fi
-  # doc 16 §3.3：有待恢复 ID 时，先从登记的备份恢复整组正式 env；备份不完整就保留现场等待人工核验
   pending=$(state_get pending_config_release_id)
   if [ -n "$pending" ]; then
     valid_release_id "$pending" || { log "待恢复 ID 不合法：$pending"; return 1; }
     replace_formal_app_config "$DEPLOY_ROOT/config/.pending/$pending/previous" || return 1
   fi
-  # 正式 env 是 raw 文件：目标快照若不按 raw 读取，替换容器后会把它解析错
-  check_raw_env_format "$COMPOSE_FILE" || return 1
-  precheck_ports || return 1
-  preflight_existing_services "$rid" --allow-missing-backends || return 1
-  state_write deploying "$current" "$previous" "rollback $rid"
-  drain
-  # 手动回退按目标快照重建三个应用，即使前端镜像与现场相同也重新应用目标 Compose（doc 17 §4.2）
-  bring_up_apps metaweave nl2sql frontend
-  apps_smoke maintenance
-  undrain; apps_smoke public
-  verify_running_images "$rid" || return 1
   if [ "$rid" = "$current" ]; then
-    state_write ready "$current" "$previous" "rollback $current（实际恢复，保留 previous）" --clear-pending
+    load_release_snapshot "$current" || return 1
+  fi
+  if [ "$rid" = "$current" ] && state_has_started; then
+    started=$(state_get started_services)
+    load_release_snapshot "$current" || return 1
+    check_raw_env_format "$COMPOSE_FILE" || return 1
+    state_write deploying "$current" "$previous" "rollback $current"
+    if [ -n "$started" ]; then
+      recover_current "$current" "$previous" "rollback $current" 0 || return 1
+    else
+      use_formal_app_config
+      undrain || return 1
+      verify_current_release "$current" || return 1
+      state_write ready "$current" "$previous" "rollback $current（空切换记录已清除）" --clear-pending || return 1
+    fi
+  elif [ "$rid" = "$current" ] && [ "$phase" != ready ]; then
+    load_release_snapshot "$current" || return 1
+    state_write deploying "$current" "$previous" "rollback $current" --fresh-services
+    services_add metaweave nl2sql frontend || return 1
+    recover_current "$current" "$previous" "rollback $current" 0 || return 1
+  elif [ "$rid" = "$current" ]; then
+    if ! precheck_ports; then
+      state_write recovery_required "$current" "$previous" "rollback $current 端口预检失败"
+      return 1
+    fi
+    if verify_current_release "$rid"; then
+      log "rollback 同版本核验通过，引用不变"
+      [ -z "$pending" ] || state_write ready "$current" "$previous" "rollback $current" --clear-pending
+      return 0
+    fi
+    state_write recovery_required "$current" "$previous" "rollback $rid 现场不符，准备恢复"
+    log "同版本现场不符，按目标快照实际恢复 $rid"
+    preflight_existing_services "$current" --allow-missing-backends || return 1
+    state_write deploying "$current" "$previous" "rollback $current" --fresh-services
+    # doc 17.1 §3.3：没有切换记录时按运行身份限定恢复对象，身份不符或缺失的应用才重建，健康且匹配的应用保留。
+    # 定位不到具体服务的故障（维护标记残留、门闩未开放、普通冒烟失败）沿用三个应用全部重建的既有处理。
+    mapfile -t drifted < <(drifted_apps "$current")
+    [ "${#drifted[@]}" -gt 0 ] || drifted=(metaweave nl2sql frontend)
+    log "恢复范围：${drifted[*]}"
+    services_add "${drifted[@]}" || return 1
+    # 这条窄范围路径在验收阶段遇到定位不到服务的故障时，把三个应用并入恢复列表（见 recover_current），
+    # 下一次 rollback current 按三个应用恢复；数据库发布和其他失败恢复的路径不传这组参数，范围不变。
+    recover_current "$current" "$previous" "rollback $current" 0 metaweave nl2sql frontend || return 1
   else
+    check_release_snapshot "$current" || return 1
+    load_release_snapshot "$rid" || return 1
+    check_raw_env_format "$COMPOSE_FILE" || return 1
+    diff=$(compose_diff "$current") || return 1
+    while IFS=$'\t' read -r svc reason; do
+      [ -n "$svc" ] || continue
+      replace+=("$svc")
+      log "计划 $svc：目标快照 Compose 或挂载文件变化（$reason）"
+    done < <(DIFF_JSON="$diff" $PYTHON_BIN - <<'PY'
+import json, os
+for service, reasons in json.loads(os.environ["DIFF_JSON"])["changed"].items():
+    print(service + "\t" + "；".join(reasons))
+PY
+    )
+    while read -r app; do
+      [ -n "$app" ] || continue
+      contains_service "$app" "${replace[@]}" || replace+=("$app")
+      log "计划 $app：目标快照镜像变化"
+    done < <($PYTHON_BIN - "$RELEASES_DIR/$current/manifest.json" "$RELEASES_DIR/$rid/manifest.json" <<'PY'
+import json, sys
+before, after = (json.load(open(path))["applications"] for path in sys.argv[1:])
+for app in ("metaweave", "nl2sql", "frontend"):
+    if any(before[app].get(key) != after[app].get(key) for key in ("image", "image_id")):
+        print(app)
+PY
+    )
+    frontend_target=$($PYTHON_BIN - "$RELEASES_DIR/$rid/manifest.json" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1]))["applications"]["frontend"]["image"])
+PY
+    )
+    if ! contains_service frontend "${replace[@]}"; then
+      frontend_state=0
+      frontend_image_state "$frontend_target" || frontend_state=$?
+      [ "$frontend_state" != 2 ] || { log "无法确认 frontend 状态"; return 1; }
+      [ "$frontend_state" = 0 ] || replace+=(frontend)
+    fi
+    precheck_ports || return 1
+    preflight_existing_services "$rid" --allow-missing-backends || return 1
+    plan_consumer_links replace || return 1
+    if contains_service neo4j "${replace[@]}"; then
+      prepare_neo4j_plugin "$rid" check || return 1
+    fi
+    if [ "${#replace[@]}" -eq 0 ]; then
+      verify_running_images "$rid" || return 1
+      apps_smoke public || return 1
+    else
+      # 与 release 相同：切回 current 快照的加载是最后一道会拒绝的核验，排在采集 Attu 基线之前；零替换路径不采集基线
+      load_release_snapshot "$current" || return 1
+      use_formal_app_config
+      prepare_retained_attu || return 1
+      link_attu_when_baseline_empty replace || return 1
+      state_write deploying "$current" "$previous" "rollback $rid" --fresh-services
+      local ok=1
+      drain || return 1
+      load_release_snapshot "$rid" || return 1
+      bring_up_services "$rid" "${replace[@]}" || ok=0
+      if [ "$ok" = 1 ]; then validate_rebuilt_reads "${replace[@]}" || ok=0; fi
+      if [ "$ok" = 1 ]; then
+        apps_smoke maintenance || ok=0
+        if [ "$ok" = 1 ]; then
+          if undrain; then apps_smoke public || ok=0; else ok=0; fi
+        fi
+        if [ "$ok" = 1 ]; then verify_running_images "$rid" || ok=0; fi
+      fi
+      if [ "$ok" = 0 ]; then
+        recover_current "$current" "$previous" "rollback $rid" || return 1
+      fi
+    fi
     state_write ready "$rid" "$current" "rollback $rid" --clear-pending
   fi
   remove_app_config_temps
-  if [ -n "$pending" ]; then rm -rf -- "$DEPLOY_ROOT/config/.pending/$pending"; fi  # 成功恢复后才清理备份
+  rm -f "$STATE_DIR/.attu-milvus-baseline.json"
+  if [ -n "$pending" ]; then rm -rf -- "$DEPLOY_ROOT/config/.pending/$pending"; fi
   log "rollback 完成：current=$(state_get current) previous=$(state_get previous)"
+}
+
+services_handoff() {
+  local svc="$1" current="$2"; shift 2
+  $PYTHON_BIN - "$STATE_FILE" "$svc" "$current" "$@" <<'PY'
+import json, os, sys, tempfile
+path, service, current = sys.argv[1:4]
+data = json.load(open(path, encoding="utf-8"))
+if data.get("current") != current or service not in data.get("started_services", []):
+    raise SystemExit("current 或 started_services 已变化，拒绝登记手工恢复")
+data["started_services"].remove(service)
+for consumer in sys.argv[4:]:
+    if consumer not in data["started_services"]:
+        data["started_services"].append(consumer)
+# 续跑还要让新消费者读取这个已手工恢复的数据库：只记下它的名字，随服务列表一起保留和清除
+handed = data.setdefault("handed_over_databases", [])
+if service not in handed:
+    handed.append(service)
+data["updated_at"] = __import__("datetime").datetime.now().isoformat(timespec="seconds")
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+with os.fdopen(fd, "w") as handle:
+    json.dump(data, handle, ensure_ascii=False, indent=1); handle.flush(); os.fsync(handle.fileno())
+os.replace(tmp, path)
+PY
+}
+
+cmd_handoff() {  # 维护者已用 current 手工恢复一个数据库后，登记剩余恢复工作
+  local svc="$1" current started skip="" other
+  case "$svc" in postgres|neo4j|milvus) ;; *) die "handoff 仅接受 postgres|neo4j|milvus" ;; esac
+  current=$(state_get current); started=$(state_get started_services)
+  [ -n "$current" ] || die "handoff 需要 current"
+  contains_service "$svc" "${started//,/ }" || die "$svc 不在 started_services 中，拒绝登记"
+  load_release_snapshot "$current" || return 1
+  check_raw_env_format "$COMPOSE_FILE" || return 1
+  for other in $SERVICES; do
+    [ "$other" = "$svc" ] || skip+="${skip:+,}$other"
+  done
+  preflight_existing_services "$current" --allow-missing-backends --skip-services "$skip" || return 1
+  wait_healthy "$svc" || return 1
+  if [ "$svc" = neo4j ]; then
+    prepare_neo4j_plugin "$current" check || return 1
+  fi
+  # doc 17.1 §3.3：登记前在应用网络上用独立检查器（复用 smoke.py 的一项）核对数据库，不经过接下来要重建的
+  # 旧业务进程；新消费者对它的读取由续跑的 rollback current 在开放入口前完成。
+  infra_check "$current" "$svc" || return 1
+  # 同一外层锁内再次核对 current 和列表，原子移除已恢复服务、并入其全部直接消费者，并记下被交接的数据库。
+  services_handoff "$svc" "$current" $(direct_consumers "$svc") || return 1
+  log "$svc 手工恢复已登记；剩余 started_services=$(state_get started_services)"
+  log "释放本次锁后，请执行 rollback $current 完成剩余恢复"
 }
 
 main() {
@@ -880,7 +1354,8 @@ main() {
     bootstrap) cmd_bootstrap "${1:?用法：deploy.sh bootstrap <release_id>}" ;;
     release)   cmd_release   "${1:?用法：deploy.sh release <release_id>}" ;;
     rollback)  cmd_rollback  "${1:?用法：deploy.sh rollback <release_id>}" ;;
-    *) die "用法：deploy.sh bootstrap|release|rollback <release_id>" ;;
+    handoff)   cmd_handoff   "${1:?用法：deploy.sh handoff <postgres|neo4j|milvus>}" ;;
+    *) die "用法：deploy.sh bootstrap|release|rollback <release_id>；或 handoff <数据库>" ;;
   esac
 }
 main "$@"

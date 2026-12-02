@@ -39,6 +39,16 @@ def release(tmp_path):
         p.write_text(
             '{"deployment_contract_version":1}'
             if name == "contract.json"
+            else """services:
+  postgres:
+    volumes:
+      - ./postgres/01-create-databases.sh:/docker-entrypoint-initdb.d/01-create-databases.sh:ro
+  milvus:
+    volumes:
+      - ./milvus/embedEtcd.yaml:/milvus/configs/embedEtcd.yaml:ro
+      - ./milvus/user.yaml:/milvus/configs/user.yaml:ro
+"""
+            if name == "compose.yaml"
             else f"original {name}\n"
         )
     env_file = tmp_path / "deploy.env"
@@ -92,7 +102,8 @@ def interpolate():
 if a[:2]==['image','inspect']:
  print(d['images'][a[-1]])
 elif a[0]=='inspect':
- if a[2]=='{{.State.Running}}': print('false' if a[-1] in d.get('stopped',[]) else 'true')
+ if a[2]=='{{range .Mounts}}{{.Type}}|{{.Name}}|{{.Destination}};{{end}}': print(d.get('mounts',''))
+ elif a[2]=='{{.State.Running}}': print('false' if a[-1] in d.get('stopped',[]) else 'true')
  else: print(d['containers'][a[-1]])
 elif a[0]=='compose' and 'ps' in a:
  interpolate()
@@ -100,7 +111,9 @@ elif a[0]=='compose' and 'ps' in a:
  print('' if a[-1] in d.get('absent',[]) or ('cid-'+a[-1]) in d.get('stopped',[]) and '--all' not in a else 'cid-'+a[-1])
 elif a[0]=='compose' and 'config' in a:
  # 规范化渲染的替身：按 Compose 文件所在目录的名字取测试预置的渲染结果，没有则失败
- print(json.dumps(d['compose_config'][os.path.basename(os.path.dirname(a[a.index('-f')+1]))]))
+ configs=d.get('compose_config')
+ rendered={'services': {}} if configs is None else configs[os.path.basename(os.path.dirname(a[a.index('-f')+1]))]
+ print(json.dumps(rendered))
 elif a[0]=='compose' and 'exec' in a:
  interpolate()
  app=a[a.index('exec')+2]
@@ -113,6 +126,9 @@ elif a[0]=='compose' and 'run' in a:
  if '-c' in a:
   if service in d.get('config_failure',[]):
    print('private config details',file=sys.stderr); sys.exit(1)
+  # 单个数据库的检查器：state 里给出 infra_only_failure 时失败，输出里带一条不该被回显的内容
+  if d.get('infra_only_failure') and 'build_default_infra_checkers' in a[-1]:
+   print(d['infra_only_failure'] + ': do-not-leak-password',file=sys.stderr); sys.exit(1)
   print('configuration parsed'); sys.exit(0)
  time.sleep(d.get('infra_sleep',0))
  if d.get('infra_failure'):
@@ -460,6 +476,73 @@ def test_only_recovery_can_skip_confirmed_stopped_or_absent_backend(release, cha
     assert (
         release["run"]("preflight", *args, "--allow-missing-backends").returncode == 0
     )
+
+
+def test_recovery_preflight_skips_only_started_services_and_defers_infra(release):
+    args = preflight(release, absent=["neo4j", "nl2sql"])
+    assert release["run"]("preflight", *args).returncode != 0
+    result = release["run"]("preflight", *args, "--skip-services", "neo4j,nl2sql")
+    assert result.returncode == 0, result.stderr
+    calls = [json.loads(line) for line in (release["tmp"] / "calls.jsonl").read_text().splitlines()]
+    assert not any(c[-2:] == ["--scope", "infra"] for c in calls)
+    assert not any("exec" in c and "nl2sql" in c for c in calls)
+    assert release["run"]("preflight", *args, "--skip-services", "nl2sql").returncode != 0
+
+
+def test_running_volume_problem_detects_actual_rebinding(monkeypatch):
+    spec = importlib.util.spec_from_file_location("m171_mounts", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "running_container", lambda compose, service: "cid-neo4j")
+    monkeypatch.setattr(
+        module, "docker",
+        lambda *args: "volume|test-project_neo4j-data|/data;volume|test-project_neo4j-plugins|/plugins;",
+    )
+    assert module.running_volume_problem([], "test-project", RENDER, "neo4j") is None
+    monkeypatch.setattr(
+        module, "docker",
+        lambda *args: "volume|another-volume|/data;volume|test-project_neo4j-plugins|/plugins;",
+    )
+    problem = module.running_volume_problem([], "test-project", RENDER, "neo4j")
+    assert problem and "neo4j" in problem and "test-project_neo4j-data" in problem
+
+
+def test_preflight_checks_running_volume_mounts(release):
+    mounts = "".join(
+        f"volume|test-project_{alias}|{target};"
+        for alias, target in (
+            ("pg-data", "/var/lib/postgresql/data"), ("neo4j-data", "/data"),
+            ("milvus-data", "/var/lib/milvus"), ("metaweave-output", "/app/output"),
+            ("nl2sql-workspace", "/workspace"),
+        )
+    )
+    args = preflight(release, compose_config={"R1": RENDER}, mounts=mounts)
+    assert release["run"]("preflight", *args).returncode == 0
+    state = json.loads(release["state"].read_text())
+    state["mounts"] = ""
+    release["state"].write_text(json.dumps(state))
+    result = release["run"]("preflight", *args)
+    assert result.returncode != 0 and "postgres" in result.stderr
+
+
+def test_mounts_command_only_checks_actual_volumes(release):
+    args = preflight(release, compose_config={"R1": RENDER}, mounts="")
+    result = release["run"]("mounts", *args)
+    assert result.returncode != 0 and "postgres" in result.stderr
+    state = json.loads(release["state"].read_text())
+    state["mounts"] = "".join(
+        f"volume|test-project_{alias}|{target};"
+        for alias, target in (
+            ("pg-data", "/var/lib/postgresql/data"), ("neo4j-data", "/data"),
+            ("milvus-data", "/var/lib/milvus"), ("metaweave-output", "/app/output"),
+            ("nl2sql-workspace", "/workspace"),
+        )
+    )
+    release["state"].write_text(json.dumps(state))
+    result = release["run"]("mounts", *args)
+    assert result.returncode == 0, result.stderr
+    calls = [json.loads(line) for line in (release["tmp"] / "calls.jsonl").read_text().splitlines()]
+    assert not any("run" in c for c in calls)
 
 
 def test_recovery_still_rejects_running_backend_with_unreachable_control(release):
@@ -1143,6 +1226,29 @@ def test_backend_only_running_check_rejects_bad_backend(release, app, fault):
     assert result.returncode != 0 and app in result.stderr
 
 
+@pytest.mark.parametrize("fault", ["absent", "stopped", "image"])
+def test_single_application_running_check_examines_only_that_application(release, fault):
+    """doc 17.1 §3.3：同版本恢复逐个应用核验运行身份。--only 只看指定的那个应用，身份不符、停止或缺失都点名它；
+    另外两个应用健康时逐个核验通过。"""
+    release["build"]()
+    assert release["snapshot"]().returncode == 0
+    data = json.loads(release["state"].read_text())
+    if fault == "absent":
+        data["absent"] = ["frontend"]
+    elif fault == "stopped":
+        data["stopped"] = ["cid-frontend"]
+    else:
+        data["containers"]["cid-frontend"] = "sha256:" + "9" * 64
+    release["state"].write_text(json.dumps(data))
+    for app in ("metaweave", "nl2sql"):
+        assert verify_running(release, "--only", app).returncode == 0
+    result = verify_running(release, "--only", "frontend")
+    assert result.returncode != 0 and "frontend" in result.stderr
+    calls = [json.loads(line) for line in (release["tmp"] / "calls.jsonl").read_text().splitlines()]
+    queried = [call[-1] for call in calls if call[:1] == ["compose"] and "ps" in call and call[-1] in IDS]
+    assert queried[-3:] == ["metaweave", "nl2sql", "frontend"]  # 每次只查询指定的应用
+
+
 # ---------------------------------------------------------------- doc 17 §3.3：运行身份核验时的 Compose 插值
 
 SNAPSHOT_IMAGES = {
@@ -1227,7 +1333,13 @@ args = sys.argv[1:]
 if args[:2] == ["image", "inspect"]:
     print("sha256:" + hashlib.sha256(args[-1].encode()).hexdigest())
 elif args[0] == "compose":
-    with open(os.environ["PROBE_LOG"], "a") as handle:  # Docker 进程里看到的三个应用镜像变量
+    if "config" in args:
+        # 规范化渲染（登记快照，以及加载快照时核对挂载声明）带 --no-interpolate，三个应用镜像变量与它无关：
+        # 直接转发给真实 Compose，不创建容器，也不记进探针日志。
+        assert "--no-interpolate" in args
+        result = subprocess.run(["docker", "--context", "default", *args])
+        sys.exit(result.returncode)
+    with open(os.environ["PROBE_LOG"], "a") as handle:  # 会插值的 Compose 调用：Docker 进程里看到的三个应用镜像变量
         names = ("METAWEAVE_IMAGE", "NL2SQL_IMAGE", "FRONTEND_IMAGE")
         handle.write(json.dumps({name: os.environ.get(name) for name in names}) + "\\n")
     index = args.index("ps")
@@ -1256,6 +1368,24 @@ class TestComposeInterpolationWithRealCompose:
             target = tmp_path / "deploy" / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(REPO_ROOT / "deploy" / name, target)
+        compose = tmp_path / "deploy/compose.yaml"
+        # 裸相对路径的 bind 只有长语法成立：短语法里不带 ./ 的名字是命名卷。另挂一个带点别名的命名卷，
+        # 渲染是 type: volume，不能被当成文件挂载。
+        compose.write_text(
+            compose.read_text(encoding="utf-8")
+            .replace(
+                "      - neo4j-data:/data\n",
+                "      - neo4j-data:/data\n"
+                "      - neo4j.extra.logs:/extra-logs\n"
+                "      - type: bind\n"
+                "        source: settings.conf\n"
+                "        target: /etc/neo4j/settings.conf\n"
+                "        read_only: true\n",
+                1,
+            )
+            .replace("\nvolumes:\n", "\nvolumes:\n  neo4j.extra.logs: {}\n", 1)
+        )
+        (tmp_path / "deploy/settings.conf").write_text("setting=true\n")
         (tmp_path / "metaweave.env").touch()
         (tmp_path / "nl2sql.env").touch()
         (tmp_path / "control").mkdir()
@@ -1332,11 +1462,104 @@ class TestComposeInterpolationWithRealCompose:
         assert rendered["services"]["metaweave"]["image"] == "${METAWEAVE_IMAGE:?deploy.env 需提供 METAWEAVE_IMAGE}"
         assert "must-not-render" not in normalized.stdout
 
+    def test_snapshot_covers_every_rendered_relative_bind_file(self, snapshot):
+        target, _, _, _, _ = snapshot
+        normalized = self.compose(
+            snapshot, "config", "--no-interpolate", "--no-env-resolution", "--no-path-resolution", "--format", "json"
+        )
+        assert normalized.returncode == 0, normalized.stderr
+        rendered = json.loads(normalized.stdout)
+        expected = {"compose.yaml", "contract.json"}
+        for service in rendered["services"].values():
+            for mount in service.get("volumes") or []:
+                source = mount.get("source", "")
+                if mount.get("type") == "bind" and source and not source.startswith(("/", "$", "~")):
+                    relative = os.path.normpath(source)
+                    assert (target / relative).is_file()
+                    expected.add(relative)
+        manifest = json.loads((target / "manifest.json").read_text())
+        assert set(manifest["config_hashes"]) == expected
+        for relative in expected:
+            assert manifest["config_hashes"][relative] == hashlib.sha256((target / relative).read_bytes()).hexdigest()
+
+    def test_bare_relative_bind_is_copied_and_its_hash_is_required(self, snapshot):
+        """审核第 1 轮第 2 项：新增的裸相对路径 bind 被复制进快照并登记哈希；删掉清单条目后加载拒绝并点名。"""
+        target, env_file, _, _, run = snapshot
+        assert (target / "settings.conf").read_text() == "setting=true\n"
+        manifest_path = target / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        assert manifest["bind_files"]["neo4j"] == ["settings.conf"]
+        assert manifest["config_hashes"]["settings.conf"] == hashlib.sha256(b"setting=true\n").hexdigest()
+        del manifest["config_hashes"]["settings.conf"]
+        manifest_path.write_text(json.dumps(manifest))
+        result = run("load", "--snapshot", target, "--env-file", env_file)
+        assert result.returncode != 0 and "settings.conf" in result.stderr
+        # 放回条目后，load 对现有调用者的命令和四行输出不变：三个应用镜像引用，加快照 Compose 的路径
+        manifest["config_hashes"]["settings.conf"] = hashlib.sha256(b"setting=true\n").hexdigest()
+        manifest_path.write_text(json.dumps(manifest))
+        result = run("load", "--snapshot", target, "--env-file", env_file)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == [
+            *(f"insightweave/{app}:{tag}" for app, tag in self.TAGS.items()), str(target / "compose.yaml")
+        ]
+
+    def test_load_refuses_a_declared_bind_absent_from_both_the_manifest_and_the_directory(self, snapshot):
+        """协调者补验：加载不能只信清单。快照 Compose 仍声明 type: bind、source: settings.conf，而 bind_files 和
+        config_hashes 都没有它、目录里也没有这个文件时，load 按快照内的 Compose 独立确定应存在的文件，拒绝并点名路径。"""
+        target, env_file, _, _, run = snapshot
+        manifest_path = target / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["bind_files"]["neo4j"].remove("settings.conf")
+        del manifest["config_hashes"]["settings.conf"]
+        manifest_path.write_text(json.dumps(manifest))
+        (target / "settings.conf").unlink()
+        result = run("load", "--snapshot", target, "--env-file", env_file)
+        assert result.returncode != 0 and "settings.conf" in result.stderr
+        assert result.stdout == ""  # 拒绝时没有四行输出
+
+    def test_bare_relative_bind_is_identified_by_the_render_not_the_text_scan(self, snapshot):
+        """审核复现的形态：长语法 type: bind 的裸相对路径在规范化渲染里原样保留，登记只能来自渲染结果；
+        文本扫描只认 ./ 或 ../ 开头的写法。"""
+        target, _, _, _, _ = snapshot
+        normalized = self.compose(
+            snapshot, "config", "--no-interpolate", "--no-env-resolution", "--no-path-resolution", "--format", "json"
+        )
+        assert normalized.returncode == 0, normalized.stderr
+        mounts = json.loads(normalized.stdout)["services"]["neo4j"]["volumes"]
+        assert [mount for mount in mounts if mount["target"] == "/etc/neo4j/settings.conf"] == [
+            {"type": "bind", "source": "settings.conf", "target": "/etc/neo4j/settings.conf", "read_only": True}
+        ]
+        spec = importlib.util.spec_from_file_location("m171_text_scan", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        scanned = module.scan_relative_binds(target / "compose.yaml")
+        assert {source for sources in scanned.values() for source in sources} == {
+            "./postgres/01-create-databases.sh", "./milvus/embedEtcd.yaml", "./milvus/user.yaml"
+        }  # 阳性对照：三份 ./ 开头的挂载仍认得；settings.conf 和带点的命名卷都不在其中
+        identified = module.file_mounts(target / "compose.yaml", json.loads(normalized.stdout))
+        assert "settings.conf" in identified["neo4j"]  # 登记来自渲染结果
+        assert all("neo4j.extra.logs" not in mounts for mounts in identified.values())
+
+    def test_dotted_named_volume_is_not_registered_as_a_file(self, snapshot):
+        """带点别名的命名卷渲染为 type: volume：夹具带着它完成了登记，清单和快照目录里都没有它。"""
+        target, _, _, _, _ = snapshot
+        normalized = self.compose(
+            snapshot, "config", "--no-interpolate", "--no-env-resolution", "--no-path-resolution", "--format", "json"
+        )
+        assert normalized.returncode == 0, normalized.stderr
+        mounts = json.loads(normalized.stdout)["services"]["neo4j"]["volumes"]
+        assert [mount["type"] for mount in mounts if mount["source"] == "neo4j.extra.logs"] == ["volume"]
+        manifest = json.loads((target / "manifest.json").read_text())
+        assert "neo4j.extra.logs" not in manifest["config_hashes"]
+        assert all("neo4j.extra.logs" not in names for names in manifest["bind_files"].values())
+        assert not (target / "neo4j.extra.logs").exists()
+
     @pytest.mark.parametrize("backends_only", [True, False], ids=["backends-only", "all-apps"])
     def test_running_check_passes_when_the_env_file_lacks_the_app_images(self, snapshot, backends_only):
         target, env_file, _, probe, run = snapshot
         command = ["verify-running", "--snapshot", target, "--env-file", env_file, "--project", "drill"]
         command += ["--backends-only"] if backends_only else []
+        probe.write_text("")  # 从空日志开始：只核对本次运行身份检查里会插值的 Compose 调用
         result = run(*command)
         assert result.returncode == 0, result.stderr
         expected = {f"{app.upper()}_IMAGE": f"insightweave/{app}:{tag}" for app, tag in self.TAGS.items()}
@@ -1350,9 +1573,9 @@ class TestComposeInterpolationWithRealCompose:
             FRONTEND_IMAGE="insightweave/frontend:STALE",
         )
         assert result.returncode == 0, result.stderr
-        seen = probe.read_text()
-        assert "STALE" not in seen
-        assert [json.loads(line) for line in seen.splitlines()] == [
+        seen = probe.read_text().splitlines()  # 不插值的规范化渲染不记录，日志里只有本次 verify-running 的 Compose 调用
+        assert "STALE" not in "\n".join(seen)
+        assert [json.loads(line) for line in seen] == [
             {f"{app.upper()}_IMAGE": f"insightweave/{app}:{tag}" for app, tag in self.TAGS.items()}
         ] * 2
 
@@ -1363,20 +1586,52 @@ class TestComposeInterpolationWithRealCompose:
         assert result.returncode != 0 and "nl2sql" in result.stderr
 
 
-# ---------------------------------------------------------------- doc 17：Compose 定义比较
+# ---------------------------------------------------------------- doc 17.1：按服务比较 Compose 定义与挂载资产
 
 RENDER = {
     "name": "test-project",
     "services": {
-        "postgres": {"image": "${POSTGRES_IMAGE}", "mem_limit": "2g"},
-        "neo4j": {"image": "${NEO4J_IMAGE}"},
-        "milvus": {"image": "${MILVUS_IMAGE}"},
+        "postgres": {
+            "image": "${POSTGRES_IMAGE}",
+            "mem_limit": "2g",
+            "volumes": [
+                {"type": "bind", "source": "./postgres/01-create-databases.sh", "target": "/docker-entrypoint-initdb.d/01-create-databases.sh"},
+                {"type": "volume", "source": "pg-data", "target": "/var/lib/postgresql/data"},
+            ],
+        },
+        "neo4j": {
+            "image": "${NEO4J_IMAGE}",
+            "volumes": [{"type": "volume", "source": "neo4j-data", "target": "/data"}],
+        },
+        "milvus": {
+            "image": "${MILVUS_IMAGE}",
+            "volumes": [
+                {"type": "bind", "source": "./milvus/embedEtcd.yaml", "target": "/milvus/configs/embedEtcd.yaml"},
+                {"type": "bind", "source": "./milvus/user.yaml", "target": "/milvus/configs/user.yaml"},
+                {"type": "volume", "source": "milvus-data", "target": "/var/lib/milvus"},
+            ],
+        },
         "attu": {"image": "${ATTU_IMAGE}"},
-        "metaweave": {"image": "${METAWEAVE_IMAGE}", "mem_limit": "2g"},
-        "nl2sql": {"image": "${NL2SQL_IMAGE}"},
+        "metaweave": {
+            "image": "${METAWEAVE_IMAGE}",
+            "mem_limit": "2g",
+            "volumes": [{"type": "volume", "source": "metaweave-output", "target": "/app/output"}],
+        },
+        "nl2sql": {
+            "image": "${NL2SQL_IMAGE}",
+            "volumes": [{"type": "volume", "source": "nl2sql-workspace", "target": "/workspace"}],
+        },
         "frontend": {"image": "${FRONTEND_IMAGE}"},
     },
-    "volumes": {"pg-data": {}, "neo4j-plugins": {"external": True}},
+    "volumes": {
+        "pg-data": {},
+        "neo4j-data": {},
+        "milvus-data": {},
+        "metaweave-output": {},
+        "nl2sql-workspace": {},
+        "neo4j-plugins": {"external": True, "name": "plugins-fixed"},
+    },
+    "networks": {"default": {"driver": "bridge"}},
 }
 
 
@@ -1408,36 +1663,60 @@ def changed_service(name, **changes):
     return render
 
 
-def test_identical_compose_definitions_change_no_application(release):
-    result = release["run"](*compose_case(release))
+def difference(result):
     assert result.returncode == 0, result.stderr
-    assert result.stdout == "APPS_CHANGED=\n"
+    return json.loads(result.stdout)
 
 
-def test_changed_application_definition_only_names_the_application(release):
-    render = changed_service("metaweave", mem_limit="4g")
-    result = release["run"](*compose_case(release, render))
+def test_stop_timeout_cli_reads_the_selected_service(release):
+    render = changed_service("milvus", stop_grace_period="30s")
+    compose_case(release, render)
+    candidate = release["tmp"] / "candidate-deploy/compose.yaml"
+    result = release["run"](
+        "stop-timeout", "--compose-file", candidate, "--env-file", release["env_file"],
+        "--project", "test-project", "--service", "milvus",
+    )
     assert result.returncode == 0, result.stderr
-    assert result.stdout == "APPS_CHANGED=metaweave\n"
+    assert result.stdout == "30\n"
+    state = json.loads(release["state"].read_text())
+    state["compose_config"]["candidate-deploy"]["services"]["milvus"].pop("stop_grace_period")
+    release["state"].write_text(json.dumps(state))
+    result = release["run"](
+        "stop-timeout", "--compose-file", candidate, "--env-file", release["env_file"],
+        "--project", "test-project", "--service", "milvus",
+    )
+    assert result.returncode == 0 and result.stdout == "\n"
 
 
-@pytest.mark.parametrize("service", ["postgres", "neo4j", "milvus", "attu"])
-def test_changed_infrastructure_service_is_rejected(release, service):
-    result = release["run"](*compose_case(release, changed_service(service, mem_limit="1g")))
-    assert result.returncode != 0 and service in result.stderr
-    assert "退出普通应用发布" in result.stderr
-
-
-def test_changed_shared_resource_is_rejected(release):
+def test_plugin_volume_cli_uses_the_target_project_and_volume_definition(release):
     render = json.loads(json.dumps(RENDER))
-    del render["volumes"]["pg-data"]
-    result = release["run"](*compose_case(release, render))
-    assert result.returncode != 0 and "volumes" in result.stderr
+    render["services"]["neo4j"]["volumes"].append(
+        {"type": "volume", "source": "neo4j-plugins", "target": "/plugins"}
+    )
+    compose_case(release, render)
+    result = release["run"](
+        "plugin-volume", "--compose-file", release["tmp"] / "candidate-deploy/compose.yaml",
+        "--env-file", release["env_file"], "--project", "test-project",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "plugins-fixed\n"
+
+
+def test_identical_compose_definitions_change_no_service(release):
+    result = difference(release["run"](*compose_case(release)))
+    assert result["changed"] == {} and result["blocked"] == []
+
+
+@pytest.mark.parametrize("service", ["postgres", "neo4j", "milvus", "attu", "metaweave", "nl2sql", "frontend"])
+def test_changed_service_definition_selects_only_that_service(release, service):
+    result = difference(release["run"](*compose_case(release, changed_service(service, mem_limit="1g"))))
+    assert set(result["changed"]) == {service}
+    assert any("mem_limit" in reason for reason in result["changed"][service])
+    assert result["blocked"] == []
 
 
 @pytest.mark.parametrize("change", ["added", "removed", "removed-app"])
 def test_changed_service_set_is_rejected(release, change):
-    """服务集合的变化一律拒绝：新增未知服务、删掉基础服务，或删掉一个应用服务（不能当作"应用定义变化"）。"""
     render = json.loads(json.dumps(RENDER))
     if change == "added":
         render["services"]["minio"] = {"image": "x"}
@@ -1445,22 +1724,208 @@ def test_changed_service_set_is_rejected(release, change):
         del render["services"]["attu" if change == "removed" else "frontend"]
     result = release["run"](*compose_case(release, render))
     assert result.returncode != 0
-    assert ("minio" in result.stderr or "attu" in result.stderr or "frontend" in result.stderr)
-    assert "退出普通应用发布" in result.stderr
+    assert "minio" in result.stderr or "attu" in result.stderr or "frontend" in result.stderr
 
 
 @pytest.mark.parametrize(
-    "asset", ["postgres/01-create-databases.sh", "milvus/embedEtcd.yaml", "milvus/user.yaml"]
+    "asset,service",
+    [
+        ("postgres/01-create-databases.sh", "postgres"),
+        ("milvus/embedEtcd.yaml", "milvus"),
+        ("milvus/user.yaml", "milvus"),
+    ],
 )
-def test_changed_infrastructure_mount_asset_is_rejected(release, asset):
-    result = release["run"](*compose_case(release, asset=asset))
-    assert result.returncode != 0 and asset in result.stderr
+def test_changed_mount_asset_selects_only_its_owner(release, asset, service):
+    result = difference(release["run"](*compose_case(release, asset=asset)))
+    assert set(result["changed"]) == {service}
+    assert any(asset in reason for reason in result["changed"][service])
+
+
+@pytest.mark.parametrize("source", ["./neo4j/settings.conf", "neo4j/settings.conf"])
+def test_new_neo4j_file_mount_selects_neo4j_and_registers_the_file(release, source):
+    """渲染里的相对路径 bind 不论带不带 ./ 前缀都算文件挂载：长语法的裸相对路径在 --no-path-resolution 下原样保留。"""
+    render = changed_service("neo4j")
+    render["services"]["neo4j"]["volumes"].append(
+        {"type": "bind", "source": source, "target": "/etc/neo4j/settings.conf"}
+    )
+    args = compose_case(release, render)
+    candidate = release["tmp"] / "candidate-deploy"
+    (candidate / "neo4j").mkdir()
+    (candidate / "neo4j/settings.conf").write_text("setting=true\n")
+    result = difference(release["run"](*args))
+    assert set(result["changed"]) == {"neo4j"}
+    assert result["mount_files"]["neo4j"] == ["neo4j/settings.conf"]
+
+
+def test_rendered_bare_relative_bind_is_snapshotted_and_its_hash_is_required(release):
+    """快照登记与加载核对用同一份识别结果：渲染里的裸相对路径 bind 按原路径复制并登记 bind_files；
+    删掉它的哈希条目后加载拒绝并点名。"""
+    (release["source"] / "neo4j").mkdir()
+    (release["source"] / "neo4j/settings.conf").write_text("setting=true\n")
+    state = json.loads(release["state"].read_text())
+    render = bare_bind_render()
+    state["compose_config"] = {"source": render, "R1": render}  # 登记与加载用同一份渲染
+    release["state"].write_text(json.dumps(state))
+    release["build"]()
+    registered = release["snapshot"]()
+    assert registered.returncode == 0, registered.stderr
+    manifest_path = release["target"] / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["bind_files"]["neo4j"] == ["neo4j/settings.conf"]
+    assert (release["target"] / "neo4j/settings.conf").read_text() == "setting=true\n"
+    assert manifest["config_hashes"]["neo4j/settings.conf"] == hashlib.sha256(b"setting=true\n").hexdigest()
+    del manifest["config_hashes"]["neo4j/settings.conf"]
+    manifest_path.write_text(json.dumps(manifest))
+    result = release["run"]("load", "--snapshot", release["target"], "--env-file", release["env_file"])
+    assert result.returncode != 0 and "neo4j/settings.conf" in result.stderr
+
+
+def bare_bind_render():
+    render = changed_service("neo4j")
+    render["services"]["neo4j"]["volumes"].append(
+        {"type": "bind", "source": "neo4j/settings.conf", "target": "/etc/neo4j/settings.conf", "read_only": True}
+    )
+    return render
+
+
+def test_load_requires_every_bind_the_snapshot_compose_declares(release):
+    """加载核对不只信清单：按快照内的 Compose（同一套规范化渲染与识别）独立确定它声明的相对路径 bind。
+    清单的两个条目和文件都去掉后，load 拒绝并点名路径。"""
+    (release["source"] / "neo4j").mkdir()
+    (release["source"] / "neo4j/settings.conf").write_text("setting=true\n")
+    state = json.loads(release["state"].read_text())
+    state["compose_config"] = {"source": bare_bind_render(), "R1": bare_bind_render()}  # 登记与加载用同一份渲染
+    release["state"].write_text(json.dumps(state))
+    release["build"]()
+    registered = release["snapshot"]()
+    assert registered.returncode == 0, registered.stderr
+    load = ("load", "--snapshot", release["target"], "--env-file", release["env_file"])
+    assert release["run"](*load).returncode == 0  # 完整的快照照常加载
+    manifest_path = release["target"] / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["bind_files"]["neo4j"].remove("neo4j/settings.conf")
+    del manifest["config_hashes"]["neo4j/settings.conf"]
+    manifest_path.write_text(json.dumps(manifest))
+    (release["target"] / "neo4j/settings.conf").unlink()
+    result = release["run"](*load)
+    assert result.returncode != 0 and "neo4j/settings.conf" in result.stderr
+
+
+def test_snapshot_registered_before_bind_files_still_loads(release):
+    """已登记的旧快照没有 bind_files：按当时固定的三份加上快照 Compose 声明的挂载核对，照常加载。"""
+    release["build"]()
+    registered = release["snapshot"]()
+    assert registered.returncode == 0, registered.stderr
+    manifest_path = release["target"] / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    assert set(manifest.pop("bind_files")["milvus"]) == {"milvus/embedEtcd.yaml", "milvus/user.yaml"}
+    manifest_path.write_text(json.dumps(manifest))
+    result = release["run"]("load", "--snapshot", release["target"], "--env-file", release["env_file"])
+    assert result.returncode == 0, result.stderr
+    assert len(result.stdout.splitlines()) == 4
+
+
+def test_dotted_named_volumes_are_not_file_mounts_without_rendered_mount_details(release):
+    """渲染没有给出长格式挂载（替身、旧输入）时，文本扫描只认 ./ 或 ../ 开头的写法：短语法里不带前缀的名字、
+    长语法的 type: volume 都是命名卷，不能要求同名文件存在。"""
+    compose = release["source"] / "compose.yaml"
+    compose.write_text(
+        compose.read_text()
+        + "  attu:\n    volumes:\n      - attu.ui:/data\n      - type: volume\n        source: attu.db\n        target: /db\n"
+        + "volumes:\n  attu.ui: {}\n  attu.db: {}\n"
+    )
+    release["build"]()
+    registered = release["snapshot"]()
+    assert registered.returncode == 0, registered.stderr
+    assert json.loads((release["target"] / "manifest.json").read_text())["bind_files"] == {
+        "postgres": ["postgres/01-create-databases.sh"],
+        "milvus": ["milvus/embedEtcd.yaml", "milvus/user.yaml"],
+    }
+
+
+def test_rendered_mount_details_take_precedence_over_the_text_scan(release):
+    """识别以渲染为准：渲染已给出某个服务的长格式挂载时，文本扫描不再给这个服务补充条目；
+    渲染没有挂载详情的服务（替身、旧输入）才按文本里的 ./ 挂载补充。"""
+    args = compose_case(release)
+    candidate = release["tmp"] / "candidate-deploy"
+    (candidate / "attu").mkdir()
+    (candidate / "attu/settings.conf").write_text("setting=true\n")
+    compose = candidate / "compose.yaml"
+    compose.write_text(
+        compose.read_text()
+        + "  neo4j:\n    volumes:\n      - ./neo4j/render-only.conf:/etc/neo4j/render-only.conf\n"  # 渲染里没有它
+        + "  attu:\n    volumes:\n      - ./attu/settings.conf:/app/settings.conf\n"  # 渲染里 attu 没有挂载详情
+    )
+    result = difference(release["run"](*args))
+    assert set(result["changed"]) == {"attu"}
+    assert any("attu/settings.conf" in reason for reason in result["changed"]["attu"])
+    assert result["mount_files"] == {
+        "postgres": ["postgres/01-create-databases.sh"],
+        "milvus": ["milvus/embedEtcd.yaml", "milvus/user.yaml"],
+        "attu": ["attu/settings.conf"],
+    }
+
+
+def test_file_mount_target_change_selects_the_owner(release):
+    render = json.loads(json.dumps(RENDER))
+    render["services"]["postgres"]["volumes"][0]["target"] = "/opt/init.sh"
+    result = difference(release["run"](*compose_case(release, render)))
+    assert set(result["changed"]) == {"postgres"}
+    assert any("挂载" in reason for reason in result["changed"]["postgres"])
+
+
+def test_missing_candidate_mount_file_names_service_and_path(release):
+    render = changed_service("neo4j")
+    render["services"]["neo4j"]["volumes"].append(
+        {"type": "bind", "source": "./neo4j/missing.conf", "target": "/etc/neo4j/missing.conf"}
+    )
+    result = release["run"](*compose_case(release, render))
+    assert result.returncode != 0 and "neo4j" in result.stderr and "neo4j/missing.conf" in result.stderr
+
+
+def test_changed_infrastructure_image_is_rejected_even_before_snapshot(release):
+    render = changed_service("neo4j", image="neo4j:new")
+    result = release["run"](*compose_case(release, render))
+    assert result.returncode != 0 and "neo4j" in result.stderr and "image" in result.stderr
+
+
+def test_volume_alias_change_with_same_actual_name_is_not_an_effective_change(release):
+    render = json.loads(json.dumps(RENDER))
+    render["volumes"]["renamed"] = {
+        **render["volumes"].pop("neo4j-data"), "name": "test-project_neo4j-data"
+    }
+    render["services"]["neo4j"]["volumes"][0]["source"] = "renamed"
+    result = difference(release["run"](*compose_case(release, render)))
+    assert result["changed"] == {} and result["blocked"] == []
+
+
+def test_network_alias_change_with_same_actual_name_is_not_an_effective_change(release):
+    render = json.loads(json.dumps(RENDER))
+    render["networks"]["renamed"] = {
+        **render["networks"].pop("default"), "name": "test-project_default"
+    }
+    for service in render["services"].values():
+        service["networks"] = {"renamed": None}
+    result = difference(release["run"](*compose_case(release, render)))
+    assert result["changed"] == {} and result["blocked"] == []
+
+
+def test_existing_volume_rebinding_is_rejected(release):
+    render = json.loads(json.dumps(RENDER))
+    render["volumes"]["other"] = {}
+    render["services"]["neo4j"]["volumes"][0]["source"] = "other"
+    result = release["run"](*compose_case(release, render))
+    assert result.returncode != 0 and "neo4j" in result.stderr and "test-project_neo4j-data" in result.stderr
+
+
+def test_existing_network_definition_change_is_rejected(release):
+    render = json.loads(json.dumps(RENDER))
+    render["networks"]["default"]["driver"] = "overlay"
+    result = release["run"](*compose_case(release, render))
+    assert result.returncode != 0 and "default" in result.stderr and "postgres" in result.stderr
 
 
 def symlink_case(release):
-    """候选 Compose 是符号链接：candidate-deploy 里留着没改的资产副本，compose.alias.yaml 指向
-    elsewhere/compose.yaml（定义相同），Postgres 初始化脚本的改动只在 elsewhere 里。返回 compose-diff
-    的参数（候选是别名路径）和真实目录。"""
     args = compose_case(release)
     candidate = release["tmp"] / "candidate-deploy"
     real = release["tmp"] / "elsewhere"
@@ -1468,27 +1933,23 @@ def symlink_case(release):
     (candidate / "compose.yaml").unlink()
     alias = candidate / "compose.alias.yaml"
     alias.symlink_to(real / "compose.yaml")
-    (real / "postgres" / "01-create-databases.sh").write_text("changed\n")
+    (real / "postgres/01-create-databases.sh").write_text("changed\n")
     state = json.loads(release["state"].read_text())
-    state["compose_config"]["elsewhere"] = RENDER  # 解析符号链接之后渲染的是真实文件
+    state["compose_config"]["elsewhere"] = RENDER
     release["state"].write_text(json.dumps(state))
     index = args.index("--candidate") + 1
     return args[:index] + (alias,) + args[index + 1 :], real
 
 
-def test_symlinked_candidate_compose_is_checked_against_the_real_files_assets(release):
-    """快照登记（create_snapshot）先解析符号链接、再从真实文件所在目录复制资产；比较必须核对同一处，
-    否则别名目录里没改的副本会让挂载文件的变化绕过去。"""
+def test_symlinked_candidate_compose_checks_assets_beside_the_real_file(release):
     args, real = symlink_case(release)
-    result = release["run"](*args)
-    assert result.returncode != 0
-    assert "postgres/01-create-databases.sh" in result.stderr and "退出普通应用发布" in result.stderr
+    result = difference(release["run"](*args))
+    assert set(result["changed"]) == {"postgres"}
     shutil.copy2(release["source"] / "postgres/01-create-databases.sh", real / "postgres/01-create-databases.sh")
-    assert release["run"](*args).returncode == 0  # 真实目录里的资产没改：通过
+    assert difference(release["run"](*args))["changed"] == {}
 
 
-def test_snapshot_registers_the_files_behind_a_symlinked_compose(release):
-    """这条不变量是上一条测试的前提：登记快照时，Compose 文件和相对资产都取符号链接指向的那一份。"""
+def test_snapshot_registers_files_behind_a_symlinked_compose(release):
     release["build"]()
     candidate = release["tmp"] / "candidate-deploy"
     real = release["tmp"] / "elsewhere"
@@ -1499,7 +1960,6 @@ def test_snapshot_registers_the_files_behind_a_symlinked_compose(release):
     candidate.mkdir()
     alias = candidate / "compose.alias.yaml"
     alias.symlink_to(real / "compose.yaml")
-    shutil.copy2(release["source"] / "postgres/01-create-databases.sh", candidate / "postgres-x")  # 别名目录里的副本
     result = release["run"](
         "snapshot", "--release-id", "R1", "--source-sha", SHA, "--candidate", release["candidate"],
         "--compose-file", alias, "--env-file", release["env_file"], "--releases-dir", release["tmp"] / "releases",
@@ -1509,27 +1969,68 @@ def test_snapshot_registers_the_files_behind_a_symlinked_compose(release):
     assert (release["target"] / "compose.yaml").read_bytes() == (real / "compose.yaml").read_bytes()
 
 
+def test_snapshot_load_requires_every_mount_hash(release):
+    release["build"]()
+    assert release["snapshot"]().returncode == 0
+    manifest = release["target"] / "manifest.json"
+    data = json.loads(manifest.read_text())
+    del data["config_hashes"]["milvus/user.yaml"]
+    manifest.write_text(json.dumps(data))
+    result = release["run"]("load", "--snapshot", release["target"], "--env-file", release["env_file"])
+    assert result.returncode != 0 and "milvus/user.yaml" in result.stderr
+
+
 def test_failed_compose_render_is_rejected_without_echoing_output(release):
     args = compose_case(release)
     state = json.loads(release["state"].read_text())
     del state["compose_config"]["candidate-deploy"]
-    state["render_leak"] = "SECRET=must-not-copy"
     release["state"].write_text(json.dumps(state))
     result = release["run"](*args)
     assert result.returncode != 0 and "Compose 配置渲染失败" in result.stderr
-    assert "must-not-copy" not in result.stdout + result.stderr
+
+
+def test_infra_only_runs_one_smoke_checker_in_a_throwaway_container(release):
+    """手工恢复后的交接：只核对指定的那个数据库。在应用网络上的一次性检查容器里复用 smoke.py 的对应检查器，
+    smoke.py 本身不变；检查器失败时只报告失败的数据库，不回显它的输出。"""
+    release["build"]()
+    assert release["snapshot"]().returncode == 0
+    base = ("infra", "--snapshot", release["target"], "--env-file", release["env_file"], "--project", "test-project")
+
+    def runs():
+        calls = [json.loads(line) for line in (release["tmp"] / "calls.jsonl").read_text().splitlines()]
+        return [call for call in calls if call[:1] == ["compose"] and "run" in call]
+
+    assert release["run"](*base, "--only", "neo4j").returncode == 0
+    (run_call,) = runs()
+    assert run_call[run_call.index("--name") + 1].startswith("test-project-infra-neo4j-check-")
+    assert run_call[run_call.index("--entrypoint") + 1 :] == [
+        "python", "metaweave", "-c",
+        "from deploy.scripts.smoke import build_default_infra_checkers; build_default_infra_checkers()['neo4j']()",
+    ]
+    assert release["run"](*base).returncode == 0  # 不指定数据库时仍是整套三项检查
+    assert runs()[-1][-3:] == ["/app/deploy/scripts/smoke.py", "--scope", "infra"]
+    data = json.loads(release["state"].read_text())
+    data["infra_only_failure"] = "neo4j"
+    release["state"].write_text(json.dumps(data))
+    result = release["run"](*base, "--only", "neo4j")
+    assert result.returncode != 0 and "基础设施预检失败：neo4j" in result.stderr
+    assert "do-not-leak" not in result.stdout + result.stderr
+    rejected = release["run"](*base, "--only", "attu")  # 不是数据库的名字：调用 Docker 之前就拒绝
+    assert rejected.returncode != 0 and len(runs()) == 3
 
 
 @pytest.mark.skipif(not real_compose_available(), reason="本机没有支持三个规范化开关的 docker compose")
 class TestComposeDiffWithRealCompose:
-    """用真实的 docker compose config 渲染部署配置（哑值 env），不创建任何容器。"""
+    """用真实 docker compose config 渲染部署配置（哑值 env），不创建任何容器。"""
 
     @pytest.fixture
     def deploy_root(self, tmp_path):
-        root = tmp_path / "deploy"
-        for name in FILES:
-            (root / name).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(REPO_ROOT / "deploy" / name, root / name)
+        current = tmp_path / "current"
+        candidate = tmp_path / "candidate"
+        for target in (current, candidate):
+            for name in FILES:
+                (target / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / "deploy" / name, target / name)
         env_file = tmp_path / "deploy.env"
         env_file.write_text(
             "POSTGRES_IMAGE=p@1\nNEO4J_IMAGE=n@1\nMILVUS_IMAGE=m@1\nATTU_IMAGE=a@1\n"
@@ -1539,111 +2040,66 @@ class TestComposeDiffWithRealCompose:
             "METAWEAVE_ENV_FILE=/x/config/metaweave.env\nNL2SQL_ENV_FILE=/x/config/nl2sql.env\n"
             "DEPLOY_CONTROL_DIR=/x/control\n"
         )
-        current = root / "current"
-        candidate = root / "candidate"
-        for target in (current, candidate):
-            shutil.copytree(root, target, ignore=shutil.ignore_patterns("current", "candidate"))
-        # 已登记的快照清单：挂载资产以文件哈希登记
-        (current / "manifest.json").write_text(
-            json.dumps(
-                {"config_hashes": {name: hashlib.sha256((current / name).read_bytes()).hexdigest() for name in FILES}}
-            )
-        )
-        return root, current, candidate, env_file
+        (current / "manifest.json").write_text(json.dumps({"config_hashes": {
+            name: hashlib.sha256((current / name).read_bytes()).hexdigest() for name in FILES
+        }}))
+        return current, candidate, env_file
 
     def difference(self, deploy_root, candidate=None):
-        """candidate：实际指定的候选 Compose 文件；缺省是候选目录里的 compose.yaml。"""
-        _, current, default, env_file = deploy_root
-        spec = importlib.util.spec_from_file_location("m17_manifest", SCRIPT)
+        current, default, env_file = deploy_root
+        spec = importlib.util.spec_from_file_location("m171_manifest", SCRIPT)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         return module.compose_changes(current, candidate or default / "compose.yaml", env_file, "insightweave-local")
 
     def test_identical_files_in_different_directories_are_not_a_change(self, deploy_root):
-        assert self.difference(deploy_root) == {"infra": [], "apps": [], "shared": [], "assets": []}
+        result = self.difference(deploy_root)
+        assert result["changed"] == {} and result["blocked"] == []
+        assert result["mount_files"]["postgres"] == ["postgres/01-create-databases.sh"]
+        assert result["mount_files"]["milvus"] == ["milvus/embedEtcd.yaml", "milvus/user.yaml"]
 
-    def test_comparison_reads_the_named_candidate_file_not_the_default_name(self, deploy_root):
-        """候选 Compose 可以不叫 compose.yaml：比较读的是指定的那个文件，挂载资产仍按它所在的目录核对。"""
-        _, current, candidate, _ = deploy_root
+    def test_comparison_reads_the_named_candidate_file(self, deploy_root):
+        _, candidate, _ = deploy_root
         named = candidate / "compose.other.yaml"
         text = (candidate / "compose.yaml").read_text(encoding="utf-8")
         named.write_text(text.replace("max-size: 10m", "max-size: 20m"), encoding="utf-8")
-        assert self.difference(deploy_root) == {"infra": [], "apps": [], "shared": [], "assets": []}
-        difference = self.difference(deploy_root, named)
-        assert set(difference["infra"]) == {"postgres", "neo4j", "milvus", "attu"} and difference["shared"] == ["x-logging"]
-        (candidate / "milvus" / "user.yaml").write_text("changed\n", encoding="utf-8")
-        assert self.difference(deploy_root, named)["assets"] == ["milvus/user.yaml"]
+        assert self.difference(deploy_root)["changed"] == {}
+        assert set(self.difference(deploy_root, named)["changed"]) == {
+            "postgres", "neo4j", "milvus", "attu", "metaweave", "nl2sql", "frontend"
+        }
 
-    def test_symlinked_candidate_compose_is_checked_against_the_real_files_assets(self, deploy_root):
-        """候选 Compose 是符号链接：定义相同，挂载资产的改动只在它指向的目录里。"""
-        _, current, candidate, _ = deploy_root
-        real = deploy_root[0].parent / "elsewhere"
-        shutil.copytree(candidate, real)
-        (candidate / "compose.yaml").unlink()
-        alias = candidate / "compose.alias.yaml"
-        alias.symlink_to(real / "compose.yaml")
-        original = (real / "postgres" / "01-create-databases.sh").read_bytes()
-        (real / "postgres" / "01-create-databases.sh").write_text("changed\n", encoding="utf-8")
-        difference = self.difference(deploy_root, alias)
-        assert difference["assets"] == ["postgres/01-create-databases.sh"]
-        assert difference["infra"] == [] and difference["shared"] == [] and difference["apps"] == []
-        (real / "postgres" / "01-create-databases.sh").write_bytes(original)
-        assert self.difference(deploy_root, alias) == {"infra": [], "apps": [], "shared": [], "assets": []}
+    def test_comment_layout_and_application_change(self, deploy_root):
+        compose = deploy_root[1] / "compose.yaml"
+        original = compose.read_text(encoding="utf-8")
+        compose.write_text("# comment\n\n" + original.replace("    platform: linux/amd64\n", "    platform : linux/amd64\n", 1))
+        assert self.difference(deploy_root)["changed"] == {}
+        compose.write_text(original.replace("    mem_limit: 2g\n", "    mem_limit: 3g\n", 1))
+        assert set(self.difference(deploy_root)["changed"]) == {"postgres"}
 
-    def test_comment_and_layout_changes_are_not_a_change(self, deploy_root):
-        compose = deploy_root[2] / "compose.yaml"
+    def test_mounted_file_changes_select_the_owner(self, deploy_root):
+        script = deploy_root[1] / "postgres/01-create-databases.sh"
+        script.write_text(script.read_text(encoding="utf-8") + "\n# changed\n")
+        assert set(self.difference(deploy_root)["changed"]) == {"postgres"}
+        config = deploy_root[1] / "milvus/user.yaml"
+        config.write_text(config.read_text(encoding="utf-8") + "\n# changed\n")
+        result = self.difference(deploy_root)
+        assert set(result["changed"]) == {"postgres", "milvus"}
+
+    def test_default_network_definition_change_is_blocked(self, deploy_root):
+        compose = deploy_root[1] / "compose.yaml"
         text = compose.read_text(encoding="utf-8")
-        compose.write_text("# 只多了一条注释\n\n" + text.replace("    platform: linux/amd64\n", "    platform : linux/amd64\n", 1), encoding="utf-8")
-        assert self.difference(deploy_root) == {"infra": [], "apps": [], "shared": [], "assets": []}
-
-    def test_x_logging_change_reaches_infrastructure_and_is_rejected(self, deploy_root):
-        """x-logging 由七个服务共用：改它等于改了四个基础服务的定义。"""
-        compose = deploy_root[2] / "compose.yaml"
-        text = compose.read_text(encoding="utf-8")
-        assert "max-size: 10m" in text
-        compose.write_text(text.replace("max-size: 10m", "max-size: 20m"), encoding="utf-8")
-        difference = self.difference(deploy_root)
-        assert set(difference["infra"]) == {"postgres", "neo4j", "milvus", "attu"}
-        assert set(difference["apps"]) == {"metaweave", "nl2sql", "frontend"}
-        # 渲染结果保留扩展字段本身，日志里会同时列出 x-logging
-        assert difference["shared"] == ["x-logging"] and difference["assets"] == []
-
-    def test_application_service_change_is_allowed(self, deploy_root):
-        compose = deploy_root[2] / "compose.yaml"
-        text = compose.read_text(encoding="utf-8")
-        head, _, tail = text.partition("  metaweave:\n")
-        before, separator, rest = tail.partition("    mem_limit: 2g\n")
-        assert separator
-        compose.write_text(
-            head + "  metaweave:\n" + before + "    mem_limit: 3g\n" + rest, encoding="utf-8"
-        )
-        assert self.difference(deploy_root) == {"infra": [], "apps": ["metaweave"], "shared": [], "assets": []}
-
-    def test_postgres_mounted_script_change_is_rejected(self, deploy_root):
-        script = deploy_root[2] / "postgres" / "01-create-databases.sh"
-        script.write_text(script.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8")
-        difference = self.difference(deploy_root)
-        assert difference["assets"] == ["postgres/01-create-databases.sh"] and difference["infra"] == []
-
-    def test_milvus_config_change_is_rejected(self, deploy_root):
-        config = deploy_root[2] / "milvus" / "user.yaml"
-        config.write_text(config.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8")
-        assert self.difference(deploy_root)["assets"] == ["milvus/user.yaml"]
-
-    def test_postgres_service_change_is_rejected(self, deploy_root):
-        compose = deploy_root[2] / "compose.yaml"
-        text = compose.read_text(encoding="utf-8")
-        compose.write_text(text.replace("    mem_limit: 2g\n", "    mem_limit: 4g\n", 1), encoding="utf-8")
-        assert self.difference(deploy_root)["infra"] == ["postgres"]
+        compose.write_text(text + "\nnetworks:\n  default:\n    driver: overlay\n")
+        result = self.difference(deploy_root)
+        assert result["blocked"] and {item["kind"] for item in result["blocked"]} == {"network"}
 
     def test_candidate_that_cannot_be_rendered_is_rejected(self, deploy_root):
-        (deploy_root[2] / "compose.yaml").write_text("services: [broken\n", encoding="utf-8")
+        (deploy_root[1] / "compose.yaml").write_text("services: [broken\n")
         with pytest.raises(ValueError, match="Compose 配置渲染失败"):
             self.difference(deploy_root)
 
     def test_rendered_definitions_keep_secrets_unexpanded(self, deploy_root):
-        _, current, _, env_file = deploy_root
-        spec = importlib.util.spec_from_file_location("m17_render", SCRIPT)
+        current, _, env_file = deploy_root
+        spec = importlib.util.spec_from_file_location("m171_render", SCRIPT)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         rendered = json.dumps(module.compose_config(current / "compose.yaml", env_file, "insightweave-local"))

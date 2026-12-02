@@ -18,7 +18,7 @@
 ## 1. 已确认的范围
 
 - **七种部署镜像、七个常驻容器**：三个应用、三个数据库服务及一个 Attu 管理工具，每种服务一个实例，统一由同一份 `deploy/compose.yaml` 管理。
-- 三个应用镜像由项目构建；PostgreSQL、Neo4j、Milvus、Attu 使用上游固定版本镜像。
+- 三个应用镜像由项目构建；PostgreSQL、Neo4j、Milvus、Attu 使用上游固定版本镜像。Doc 17.1 起四个基础服务的常规运行配置和相对路径挂载文件也可随普通发布按服务重建，沿用固定镜像与原数据卷；镜像版本升级、现有卷换绑和现有网络定义变化仍走独立维护。
 - Runner 直接运行在现有 Debian WSL2 中，不额外作为容器；不另装一套 Docker daemon。
 - 前端镜像内含 Nginx，同时提供静态页面和 API 反向代理，不另加 Nginx 容器。
 - Milvus 使用单容器 standalone 配置，不额外启动 etcd、MinIO 或 Pulsar；Attu 是已计入七容器总数的独立管理界面。
@@ -439,7 +439,7 @@ INSIGHTWEAVE_DEPLOY_ROOT/
 
 **实施落点（问题 3 补充）：**`ci.sh` 在候选预检全部通过后写入真正的 JSON 候选清单，记录 release_id、完整源码 SHA、deployment_contract_version 和三个应用的镜像引用/实际 image ID；工作流显式传递清单路径。`snapshot_release()` 从该清单取应用身份，不从可能过期的 deploy.env 复制应用标签，并在维护前核验清单与当前 checkout、本地镜像一致。快照按原相对结构保存 compose.yaml、contract.json、postgres/01-create-databases.sh、milvus/embedEtcd.yaml、milvus/user.yaml，并在 manifest.json 记录各文件 SHA256 和四项上游引用。目录先完整准备再原子改名，不覆盖输入不同的既有版本。自动/手动恢复共用目标快照加载入口，显式切换到目标 Compose 及其目录，继续使用原项目名与当前密钥；普通冒烟通过后核对三个运行容器的实际 image ID，再写成功状态。缺失/损坏快照或镜像 ID 不符在维护前拒绝；旧 manifest.env 的缺项只能经人工核验补齐，不自动追认。过渡操作见 deploy/README.md。
 
-快照清单同时记录 PostgreSQL、Neo4j、Milvus、Attu 四项完整固定镜像引用，对应 `POSTGRES_IMAGE`、`NEO4J_IMAGE`、`MILVUS_IMAGE`、`ATTU_IMAGE`。**应用 rollback 前，目标快照的四项上游镜像引用必须与当前生效的部署配置一致，运行容器身份也须核验匹配；任一不一致就在进入维护前拒绝自动回退。**告警后继续套用旧引用不可接受。应用回退只恢复三个应用服务（Compose 操作限定服务名并使用 `--no-deps`），不以旧 Compose 全量 up 改动数据库或 Attu。发生显式数据库/Attu 版本变更后，旧应用快照能否继续使用由人工确认，不在首版增加上游自动降级或迁移回退机制。
+快照清单同时记录 PostgreSQL、Neo4j、Milvus、Attu 四项完整固定镜像引用，对应 `POSTGRES_IMAGE`、`NEO4J_IMAGE`、`MILVUS_IMAGE`、`ATTU_IMAGE`。**rollback 前，目标快照的四项上游镜像引用必须与当前生效的部署配置一致，运行容器身份也须核验匹配；任一不一致就在进入维护前拒绝自动回退。**告警后继续套用旧引用不可接受。Doc 17.1 按两个快照的实际差异选择七个服务，操作限定服务名并使用 `--no-deps`，不以旧 Compose 全量 up 改动未选中的服务。数据库或 Attu 镜像版本升级仍走独立维护，不在普通发布中自动降级或迁移数据。
 
 真实 env、令牌及 `SOURCE_CREDENTIAL_KEY` 只保留在权限受限的 `config/`，不复制到 release 目录或 artifact；不能保存/打印会展开密钥的 `docker compose config` 输出，校验可用 `config --quiet`。应用回退复用当前密钥，不自动恢复旧凭据。配置回退是独立显式操作；若当前非敏感配置与旧应用不兼容，拒绝自动回退并提示处理，不能静默覆盖配置。
 
@@ -468,7 +468,7 @@ INSIGHTWEAVE_DEPLOY_ROOT/
 | ready 且 current=A，release A | 仅核验，引用 A/原 previous 不变 | 不生成 previous=A；核验失败标记 recovery_required，提示 rollback A |
 | ready 且 current=A，release B（B≠A） | current=B，previous=A，phase=ready | 自动恢复成功则引用仍为 A/原 previous；原发布报告失败 |
 | ready 且 current=A，rollback A，现场核验通过 | 仅核验，引用不变 | 若维护标记残留、实际镜像或普通请求不符，转下行的恢复语义 |
-| 非 ready 或现场核验失败，rollback A（A=current） | **实际恢复 A 的三个应用**，保留原 previous，phase=ready | 不因元数据 current=A 就跳过替换；仍须通过预检、排空和普通请求冒烟 |
+| 非 ready 或现场核验失败，rollback A（A=current） | **按 started_services 恢复 A 的受影响服务及数据库直接消费者**，保留原 previous，phase=ready | 不因元数据 current=A 就跳过必要替换；仍须通过预检、排空、依赖读取和普通请求冒烟 |
 | current=A，previous=P，rollback P（P 非空且 P≠A） | current=P，previous=A，phase=ready | 先检查镜像/快照/契约；失败不宣称 P 已成功运行 |
 | rollback T，T 不属于 current/previous | 拒绝，引用和容器不变 | 在进入维护前拒绝，即使 T 的目录、日志或镜像存在 |
 
@@ -484,13 +484,13 @@ INSIGHTWEAVE_DEPLOY_ROOT/
 
 - 测试或构建失败：不触碰现有运行容器。
 - 数据库状态检查失败：不进入应用替换阶段，报告具体依赖；不自动清库修复。
-- 应用替换：使用已经构建的镜像和 `--no-build`；首次 bootstrap 成功后，正常发布不重建数据库容器，不执行 `compose down`。
+- 应用替换：使用已经构建的镜像和 `--no-build`；常规发布不执行 `compose down`。Doc 17.1 起，数据库或 Attu 的有效 Compose 与挂载文件变化也按服务重建，固定镜像、原卷和未选中的容器保持不变。
 - 成功边界固定为：维护令牌冒烟通过 → 移除维护标记 → 两个后端 leave 均确认成功 → 经 frontend 的**无控制令牌普通请求冒烟**通过 → 原子写入 current/previous 和 phase=ready。只完成带令牌冒烟或收到 leave 的单个 200 都不能标绿。
-- 应用替换或冒烟失败：在数据库版本、卷和结构未变化的前提下，使用本次替换前 `deployment.json.current` 指向的成功版本及其非敏感部署快照恢复三个应用，再验证。替换前先保存该身份，不能误读 previous 多回退一版。密钥按 §7.3 使用当前值。原发布仍标记失败，即使回退成功。
+- 应用替换或冒烟失败：在数据库版本、卷和结构未变化的前提下，使用本次替换前 `deployment.json.current` 指向的成功版本及其非敏感部署快照，按 `started_services` 恢复受影响服务及其中数据库的全部直接消费者，再验证。替换前先保存该身份，不能误读 previous 多回退一版。密钥按 §7.3 使用当前值。原发布仍标记失败，即使恢复成功。
 - 初次部署没有旧版本可退时如实失败；回退失败时保留诊断，不能把流水线标绿。
 - 不自动回滚数据库结构，也不承诺单机 Compose 零停机。停止旧应用前先完成 §7.5 的排空，再利用 §5.4 的优雅退出余量；排空超时不发送停止命令。
 - leave 或开放后的普通冒烟失败时，保持 deploying，重新写维护标记并 enter，再按同一排空规则尝试恢复；无法安全恢复则写 recovery_required。开放后可能已有新业务请求，不能假定候选容器没有任务而直接停止。
-- 手动回退（doc 15 §8.4）：先暂停自动发布，在独立运维检出 `/home/iw-runner/insightweave-ops/source/` 里执行；工具版本取操作开始时 current 对应的源码提交，脚本写绝对路径。见[部署手册](../deploy/README.md)。[doc 17](17_容器构建缓存与按服务发布设计.md) 起改为固定到已核验、支持 doc 17 的工具提交（记录在本机运维 README）：旧工具要求应用镜像标签等于快照的 `release_id`，会拒绝带复用标签的快照。doc 17 起正常发布只替换镜像或后端配置有变化的应用，都不变时不进入维护；失败恢复和手动回退仍重建三个应用。
+- 手动回退（doc 15 §8.4）：先暂停自动发布，在独立运维检出 `/home/iw-runner/insightweave-ops/source/` 里执行，脚本写绝对路径。见[部署手册](../deploy/README.md)。工具固定到本机运维 README 记录的、已核验且支持 Doc 17.1 的提交。正常回退按两个快照的差异选择服务；失败恢复按 `started_services` 和数据库直接消费者执行。存在 `started_services` 时先 `rollback <current>`，不得直接回退 previous。
 
 本次不引入数据库版本升级或迁移框架。今后新增表字段或升级数据库引擎时，随实际需求提供升级步骤和回退边界，不简单执行“换个数据库镜像标签”。
 
@@ -574,8 +574,9 @@ docker compose --project-name "$compose_project" --env-file "$deploy_env" \
 | --- | --- |
 | `ci.sh <release_id> --base-release <current>` | 核对干净源码 SHA、工具和网络，离线测试、构建和候选预检；全部成功才写候选清单；失败非零退出。doc 17 起日常发布必须带现场的 current 作基线，在测试和构建前核对它，并按构建输入摘要只构建有变化的应用；首次安装用 `ci.sh <release_id> --bootstrap` 构建三个应用 |
 | `deploy.sh bootstrap <release_id>` | 无成功 current 时初始化/重试，按 §6 检查实际运行容器并在变更前排空；ready 同版本仅核验；非 ready 且已有 current 提示 rollback |
-| `deploy.sh release <release_id>` | 只接受 ready 且无维护标记；同版本仅核验且保留 previous，不同版本才更新引用；失败按 §7.4 恢复。doc 17 起只替换镜像或后端配置有变化的应用，都不变时不进入维护，只读验收后登记新版本 |
-| `deploy.sh rollback <release_id>` | 目标必须属于 current/previous，再检查快照/镜像/契约；ready 同版本现场一致则仅核验，否则实际恢复；不改数据库，不开放任意历史回退 |
+| `deploy.sh release <release_id>` | 只接受 ready 且无维护标记；同版本仅核验且保留 previous，不同版本才更新引用；失败按 §7.4 恢复。Doc 17.1 按镜像、后端 env、七个服务的 Compose 与挂载文件差异选择容器，都不变时不进入维护，只读验收后登记新版本 |
+| `deploy.sh rollback <release_id>` | 目标必须属于 current/previous，再检查快照/镜像/契约；ready 同版本现场一致则仅核验，否则按差异或 `started_services` 实际恢复；存在切换记录时先恢复 current，不开放任意历史回退 |
+| `deploy.sh handoff <postgres|neo4j|milvus>` | 维护者已按 current 手工恢复一个数据库后，在部署锁内核验镜像、卷、健康和真实读取，原子移除该服务并并入全部直接消费者；随后用 `rollback <current>` 完成剩余恢复 |
 | `init_platform.py <metaweave|nl2sql|milvus> --mode <initialize|check>` | 在相应后端镜像环境内执行，职责按 §6；不加载真实业务源或调用模型 |
 | `smoke.py --scope infra` | 通过 `exec` 在具备数据库驱动的后端容器内检查 Compose 网络中的基础服务和持久化对象；不要求业务知识已发布 |
 | `smoke.py --scope apps --mode maintenance` | WSL Runner 经 `http://localhost:18080` 带令牌读取冒烟；令牌从受限配置读取，不写命令行参数或日志 |
@@ -690,7 +691,7 @@ Windows 浏览器分别从 `http://localhost:18080` 和 `http://127.0.0.1:18080`
 | 客户端断连但 NL2SQL future 未完成 | 仍算活动任务，不因 HTTP 已结束就停止容器 |
 | 普通重启 / 维护中重启 / 部署脚本中断 | 无维护标记正常恢复；有标记保持关闭；中断后需核验，不能默认放开或永久误关 |
 | 控制令牌缺失、错误或请求经 Nginx 进入控制路径 | 启用缺配置时启动失败；无授权不能操作，Nginx 不转发控制路径；日志不泄露令牌 |
-| 发布新应用版本 | 三个应用匹配同一 release_id；三个数据库、Attu 容器及已有命名卷保持不变 |
+| 发布新应用版本 | 按实际变更选择应用镜像与七个服务的容器；未选中的数据库、Attu 和已有命名卷保持不变 |
 | 新应用无法启动或代理失败 | 原发布失败；有上一成功版本时恢复并验证；首次安装无旧版本时如实失败 |
 | 回退版本缺镜像 / 回退失败 | 不报成功、不删除数据，提供诊断 |
 | rollback 目标不属于 current/previous | 进入维护前拒绝；仅构建/失败候选或更早历史版本即使有镜像、快照、日志也不获得资格 |
@@ -738,7 +739,7 @@ builder 代理、依赖构建/导入、供应商只读元数据接口及实际 S
 
 构建后的容器代码不会随宿主文件编辑自动更新。任务 3/4 若发现并修改了镜像内代码、依赖或配置，必须用新 release_id 重建受影响镜像，重新执行候选预检及受影响联调，再作为发布输入；不能继续用旧镜像宣称新代码已经验证。这是修正后的正常重建要求，不是预先安排两套镜像口径。
 
-本方案不要求先做完善的多环境发布平台、数据库自动迁移体系或零停机升级。第一版交付标准是：**GitHub 触发、同机自动测试和构建、七服务可重复部署、日常只更新应用、失败能准确报告并按条件恢复。**
+本方案不要求先做完善的多环境发布平台、数据库自动迁移体系或零停机升级。第一版交付标准是：**GitHub 触发、同机自动测试和构建、七服务可重复部署、日常按实际变更更新服务、失败能准确报告并按条件恢复。**
 
 ## 11. 官方依据与当前文档边界
 

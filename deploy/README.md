@@ -29,11 +29,11 @@ PR 合并到公开仓 paulwxq/insightweave 的 main
 - `deployment.json` 的 `phase` 为 `ready`，无维护标记，当前版本的可信快照可用，没有 `pending_config_release_id`。
 - 四个基础服务 `postgres`、`neo4j`、`milvus`、`attu` 已运行，实际镜像 ID 与目标快照的上游镜像一致，数据库及必要对象等依赖检查通过。
 - 两个现有后端 `metaweave`、`nl2sql` 已运行，部署控制接口可达且状态、契约合法，随后能够完成排空；两个后端容器的实际镜像 ID 与 `current` 清单记录的一致（doc 17）。
-- 候选的 Compose 没有改动四个基础服务的定义、服务集合、共享资源，也没有改动 PostgreSQL 初始化脚本和 Milvus 的两个配置文件（doc 17）。
+- 候选的 Compose 不改变服务集合、四个基础服务镜像、现有持久卷绑定或现有网络定义；常规服务配置、相对路径挂载文件和现有网络连接变化可以按服务发布（Doc 17.1）。
 
 这里要求运行的是**容器**；镜像是构建产物，没有“启动状态”。日常使用建议保持七个项目服务正常，但前端 `frontend` 提前运行并非普通新版本发布的硬性条件，发布过程会按目标版本保留或启动它。Docker Desktop 中其他项目的容器不需要启动。
 
-若只启动 Docker Desktop，而上述基础服务或后端仍停止，普通自动发布会在依赖预检阶段停止，不会代替宿主重启后的整套服务恢复。应先核实并恢复现有部署，再发布；首次安装走 bootstrap，异常现场按下文恢复程序处理，不绕过预检直接 `compose up`。是否配置自动启动是运维选择，手动启动并确认就绪也可以；这不是必须额外开启的自动发布功能。
+若只启动 Docker Desktop，而上述基础服务或后端仍停止，普通自动发布会在依赖预检阶段停止。应先核实并恢复现有部署，再发布。七个容器已被删除时，见[恢复当前版本](#七个容器被删除后恢复当前版本)。首次安装走 bootstrap。
 
 以上是运行环境前提，不能保证整个发布必然成功；来源核验、测试、构建、端口检查和冒烟等仍须通过。
 
@@ -59,9 +59,9 @@ PR 合并到公开仓 paulwxq/insightweave 的 main
 
 CI 在三个应用镜像预检成功后生成 `deploy/candidate-<release_id>.json`：完整源码 SHA、统一契约版本、三个应用各自实际选中的镜像引用和 image ID、每个应用的构建输入摘要 `build_input_sha256`，以及本次发布所基于的 `base_release_id`（现场 `current`；首次安装为 `null`）。Actions 显式通过 `CANDIDATE_MANIFEST` 将该路径传给发布脚本；本机手动使用时也可指定此变量，默认查找仓库 `deploy/` 下的同名文件。清单必须与当前 checkout 的源码 SHA 一致。
 
-发布前创建 `releases/<release_id>/manifest.json`，增加四项上游镜像引用，以及 `compose.yaml`、`contract.json`、`postgres/01-create-databases.sh`、`milvus/embedEtcd.yaml`、`milvus/user.yaml` 的 SHA256；这些文件按原相对目录复制。先在同目录临时目录准备，再原子改名；同版本输入不一致时拒绝覆盖。真实应用 env 不复制、不计算凭据哈希。一次发布的快照可以由不同构建版本的镜像组成：复用的镜像沿用原标签，加载和回退只读取这份清单里的实际引用与 ID，不需要再查它最早来自哪次发布（doc 17）。doc 17 之前登记的快照没有构建输入摘要，仍按原有字段核验，可以直接作为首次启用的基线。
+发布前创建 `releases/<release_id>/manifest.json`，增加四项上游镜像引用、`compose.yaml` 和 `contract.json`，以及 Compose 声明的每个相对路径 bind 文件及其 SHA256；文件按原相对目录复制，归属服务登记在 `bind_files`。相对路径 bind 以 Compose 规范化渲染里的 `type: bind` 为准：短语法须以 `./` 或 `../` 开头，不带前缀的名字是命名卷；长语法写明 `type: bind` 时可以用裸相对路径（如 `source: settings.conf`）。加载快照时既核对清单登记的 `bind_files`，也按快照内的 Compose 用同一规则独立确定它声明的挂载，两部分都须有清单条目、同路径文件和一致的哈希；没有 `bind_files` 的旧快照按当时固定的三份文件核对。缺文件、目录挂载、路径越界或目标提交未跟踪都在登记前拒绝。先在同目录临时目录准备，再原子改名；同版本输入不一致时拒绝覆盖。真实应用 env 不复制、不计算凭据哈希。一次发布的快照可以由不同构建版本的镜像组成：复用的镜像沿用原标签，加载和回退只读取这份清单里的实际引用与 ID，不需要再查它最早来自哪次发布（doc 17）。doc 17 之前登记的快照没有构建输入摘要，仍按原有字段核验，可以直接作为首次启用的基线。
 
-手动回退和发布失败后的自动恢复均读取目标快照，固定原项目名和当前受限 env 配置，只替换三个应用。实际容器 image ID 与清单一致、普通冒烟通过后才记录成功。仅有候选目录不授予回退资格，目标仍限于 current/previous。
+手动回退按两个快照的差异选择服务，发布失败后的自动恢复读取 `started_services` 并补入其中数据库的全部直接消费者；均固定原项目名、目标快照、原数据卷和当前受限 env 配置。实际容器 image ID、依赖读取与普通冒烟通过后才记录成功。仅有候选目录不授予回退资格，目标仍限于 current/previous；存在 `started_services` 时必须先 `rollback <current>`，不能直接回退 previous。
 
 **已有 `manifest.env` 旧快照不会自动视为可信新快照。**如果当前成功版本尚无完整 `manifest.json`，新发布在维护前停止，不影响现有容器。首次使用此修复前，维护者须核对旧版本对应的成功 Actions/完整源码 SHA、三个运行容器和本地镜像的 ID，再从该 Git 提交取出上述五个配置文件（不能用当前 checkout 冒充旧配置）。用新 `release_manifest.py candidate` / `snapshot` 在独立临时目录生成快照，再以 `verify-running` 核验；确认四项上游与当前配置一致后，在持有 `state/.lock` 且 Runner 空闲时保留原目录备份、安装已验证的快照。不改 current/previous，不停容器，不猜测缺失信息。无法还原的历史版本保留为旧格式并明确拒绝自动恢复。
 
@@ -83,11 +83,11 @@ doc 16 起，日常 `release` 的目标配置预检改用本次发布的候选�
 
 doc 16 起 `release` 必须带本次发布的候选配置（`CANDIDATE_APP_CONFIG_DIR`），并且 `<release_id>` 不能等于当前 current：复用当前 ID 会直接报错，不替换容器、不改变状态引用。需要同版本只读核验时用 `bootstrap <current>` 或 ready 现场下的 `rollback <current>`。
 
-`rollback <current>` 在 ready 且现场核验通过时不做替换。发现维护标记残留、门闩未开放、镜像不符或普通冒烟失败时，进入已有的预检、排空、应用恢复及两阶段冒烟流程；恢复当前版本不改变 previous。存活后端控制不可达时仍拒绝替换，不以恢复为理由强杀。
+`rollback <current>` 在 ready 且现场核验通过时不做替换。发现维护标记残留、门闩未开放、镜像不符或普通冒烟失败时，进入已有的预检、排空、应用恢复及两阶段冒烟流程；没有切换记录时只重建运行身份与 `current` 不符或已缺失的应用，健康且匹配的应用保留，定位不到具体服务的故障仍按三个应用全部重建处理；恢复当前版本不改变 previous。存活后端控制不可达时仍拒绝替换，不以恢复为理由强杀。
 
 首次 bootstrap 即使没有旧容器，也先写维护标记，再启动服务并初始化。中断重试只排空已确认仍运行的后端，只有数据库容器的现场可以继续。排空超时不替换容器：正常发布尝试 leave 后，须核验原版本的镜像、开放状态和普通请求，全部通过才写回 ready；失败则保持/重新进入维护并标记 `recovery_required`。原先已处于维护的恢复现场，超时继续保持关闭。leave 或普通冒烟失败后，自动恢复先重新写维护标记、enter 并排空，再执行旧版本恢复预检；预检失败也不开放未知现场。本次已经开始的变更若异常退出，退出处理对尚未收尾的 deploying 重建维护标记、尽力 enter 存活后端，再记录 `recovery_required`，不自动标绿或改写版本引用；控制不可达时不能保证该进程已关闭入口，须人工处理。进程被强制终止仍可能保留 deploying，同属需要核验的非就绪现场。
 
-正常发布保留前端时，要求容器的镜像引用与实际 image ID 均与目标一致；同标签但实际 ID 不符时强制重建。保留前端则在后端就绪后执行 `nginx -t` 和 reload，再做两阶段冒烟，不能只凭标签相同认定已恢复。失败恢复和手动回退不保留容器：三个应用都按目标快照强制重建，同镜像下也重新应用目标 Compose 和 env（doc 17）。
+正常发布保留前端时，要求容器的镜像引用与实际 image ID 均与目标一致；同标签但实际 ID 不符时强制重建。保留前端则在后端就绪后执行 `nginx -t` 和 reload，再做两阶段冒烟，不能只凭标签相同认定已恢复。失败恢复按 `started_services` 重建受影响服务及数据库直接消费者，手动回退按两个快照的实际差异选择服务；保留的前端同样 reload（Doc 17.1）。
 
 ### 构建范围与替换范围（doc 17）
 
@@ -103,13 +103,13 @@ doc 16 起 `release` 必须带本次发布的候选配置（`CANDIDATE_APP_CONFI
 |---|---|
 | 应用镜像引用或 image ID 变化 | 替换该应用 |
 | 某后端的候选 raw env 有新增、删除或有效值变化 | 替换该后端并注入候选 env；镜像摘要相同时复用现有镜像 |
-| 只有应用的 Compose 定义变化 | 保守地重建三个应用 |
+| 任一服务的有效 Compose 定义或相对路径挂载文件变化 | 只替换受影响的服务；数据库另按实测联动表保留或重建消费者（Doc 17.1） |
 | 前端未运行或实际镜像身份与目标不一致 | 补启动或替换前端 |
 | 以上都没有变化 | 不进入维护、不排空；只读验收（整套镜像身份和公共冒烟）后登记新的 `current`，`previous` 保持 |
 
-四个基础服务的定义、服务集合、共享资源或挂载资产（PostgreSQL 初始化脚本、Milvus 的两个配置文件）发生变化时，普通应用发布在现场切换之前被拒绝，`current` 和七个容器都保持不变，日志列出产生差异的项。涉及基础服务的改动须走单独授权的维护方案；误合并时用纠正 PR 把这些输入恢复成 `current` 快照的内容，保留可独立发布的应用改动。
+服务集合、四个基础服务镜像、现有持久卷换绑/移除/挂载点或定义变化、现有网络定义变化时，普通发布在创建候选快照前被拒绝，`current` 和运行容器保持不变，日志点名服务与资源。常规基础服务配置、PostgreSQL 初始化脚本、Milvus 配置文件、Attu 配置、共享锚点展开后的服务定义以及现有网络连接变化，均按实际受影响服务自动发布，沿用固定镜像和原数据卷（Doc 17.1）。
 
-有容器需要替换时，仍按现有流程进入维护并排空两个后端，只对 `replace` 集合执行 `up -d --no-deps --force-recreate`：先切换选中的后端并等健康，再切换前端；保留前端时执行 `nginx -t` 和 reload。两个后端的配置都没有变化时不改写正式文件。非空的替换集合成功后，原 `current` 成为 `previous`。切换后的失败按发布前的 `current` 和原正式 env 恢复，三个应用全部重建；手动 `rollback` 也重建三个应用。发布日志为每个应用记录构建、复用、保留或替换的结果及原因，配置差异只记变量名。
+有容器需要替换时，仍按现有流程进入维护并排空两个后端，只对 `replace` 集合执行 `up -d --no-deps --no-build --pull never --force-recreate`。先逐个重建选中的 PostgreSQL、Milvus、Neo4j，按 Compose 与旧容器的较大值设置停止超时，健康后等待实测秒数并做独立 infra 与保留消费者首次读取；再重建后端和 Attu，最后处理前端。每批 `up` 前原子并入 `started_services`。两个后端的配置都没有变化时不改写正式文件。非空的替换集合成功后，原 `current` 成为 `previous`。切换失败按 `started_services` 和数据库全部直接消费者恢复，正常手动回退按两个快照的差异选择服务。发布日志记录构建、复用、保留、联动或替换的结果及原因，配置差异只记变量名和文件路径。依赖读取不经过前端：数据库重建后前端可能还没替换或补启动，请求在消费者自己的容器里发出（后端用镜像内的 curl，Attu 用镜像内的 Node）。本次重建的 NL2SQL 直接在它的新容器里用已有的检查器核对目标库，不看登记数据。保留的 NL2SQL 只能经它自己的 readiness 证明读取：进入维护前先探测一次，旧进程现在读得到两个知识库才保留，否则改为联动重建——新栈没有登记数据源、源停用或只有失败的发布都是正常状态，不要求先发布数据。
 
 ### APOC 文件校验（问题 7，已修正）
 
@@ -117,7 +117,7 @@ doc 16 起 `release` 必须带本次发布的候选配置（`CANDIDATE_APP_CONFI
 
 `prepare_neo4j_plugin()` 从已核验快照读取 `NEO4J_IMAGE`，以镜像中唯一的 APOC Core JAR 为基准核对 SHA256。Neo4j 未运行且卷中没有 APOC 时才复制：先写卷内临时文件、设置 `0644`、校验，再改名为 `apoc.jar`。已有同 SHA 的 `apoc.jar` 保留不动；SHA 不同、重复版本或未知命名的 APOC 文件均停止并交由人工处理，不覆盖或清卷，不影响其他正常插件。建卷及文件操作失败会非零退出，不继续启动服务；失败只清理本次临时文件。
 
-首次 bootstrap 和无成功版本的中断重试，在启动 Neo4j 前准备或核验；运行中的 Neo4j 只读检查其实际插件卷，缺失或冲突时报错，不写卷，状态未知同样停止。同版本 `bootstrap <current>` 也执行只读插件核验，失败标记 `recovery_required` 并保留版本引用；日常应用 release/rollback 不重新安装或升级插件。
+首次 bootstrap 和无成功版本的中断重试，在启动 Neo4j 前准备或核验；运行中的 Neo4j 只读检查其实际插件卷，缺失或冲突时报错，不写卷，状态未知同样停止。同版本 `bootstrap <current>` 也执行只读插件核验，失败标记 `recovery_required` 并保留版本引用。Doc 17.1 中计划重建 Neo4j 的 release/rollback 在写入 `deploying` 和进入维护前做同一只读核验；失败恢复涉及 Neo4j 时同样先核验，不重新安装或升级插件。
 
 22 项专项回归已通过；另用固定 Neo4j 镜像和独立临时卷验证了首次准备、UID/GID `7474:7474` 只读校验、损坏 JAR 拒绝且原文件保留，临时资源已清理。文件 SHA 一致不能替代运行检查：首次启动及重启仍须验证 APOC 版本和应用所需过程。本轮未启动数据库进程，未修改现有 Neo4j 卷，也未执行正式部署故障注入。
 
@@ -210,13 +210,13 @@ git push -u origin <分支>         # 开 PR；云端 CI 通过后合并，无�
 
 ### 手动发布/回退
 
-自动发布停用或不可用时才手动操作，并且先暂停自动发布。工具用独立运维检出 `/home/iw-runner/insightweave-ops/source/`，不依赖 Runner 的 `_work`。每次操作前把它固定到**已核验、支持 doc 17 的工具提交**（完整 SHA 记录在本机运维 README `/home/iw-runner/insightweave-ops/README.md`），核对 HEAD 和干净状态；脚本写绝对路径。doc 17 之前这里取 current 的来源提交；旧工具要求应用镜像标签等于快照的 `release_id`，会拒绝带复用标签的快照，所以回退工具不再跟随 current 的源码版本，即使回退后 `current` 的源码早于 doc 17 也使用已核验的工具版本。手动发布时检出仍使用要发布的源码。占位值替换为已核实的值：
+自动发布停用或不可用时才手动操作，并且先暂停自动发布。工具用独立运维检出 `/home/iw-runner/insightweave-ops/source/`，不依赖 Runner 的 `_work`。每次操作前把它固定到**已核验、支持 Doc 17.1 的工具提交**（完整 SHA 记录在本机运维 README `/home/iw-runner/insightweave-ops/README.md`），核对 HEAD 和干净状态；脚本写绝对路径。doc 17 之前这里取 current 的来源提交；旧工具要求应用镜像标签等于快照的 `release_id`，会拒绝带复用标签的快照，所以回退工具不再跟随 current 的源码版本，即使回退后 `current` 的源码早于 doc 17 也使用已核验的工具版本。手动发布时检出仍使用要发布的源码。占位值替换为已核实的值：
 
 ```bash
 set -euo pipefail
 OPS_SOURCE=/home/iw-runner/insightweave-ops/source
 D=/home/iw-runner/insightweave-runtime
-EXPECTED_TOOL_SHA=<本机运维 README 记录的、已核验且支持 doc 17 的工具提交，40 位>
+EXPECTED_TOOL_SHA=<本机运维 README 记录的、已核验且支持 Doc 17.1 的工具提交，40 位>
 TARGET_RELEASE_ID=<已核实的 current 或 previous 的 release_id>
 
 sudo -u iw-runner git -C "$OPS_SOURCE" rev-parse HEAD        # 必须等于 EXPECTED_TOOL_SHA
@@ -254,6 +254,70 @@ sudo -u iw-runner env DEPLOY_ROOT="$D" ENV_FILE="$D/deploy.env" \
 ```
 
 `deploy.sh release` 不带 `CANDIDATE_APP_CONFIG_DIR` 会直接报错。完整命令和注意事项见 `/home/iw-runner/insightweave-ops/README.md` 与 doc 15 §8.4；首次启动开发栈（先生成两份正式 env，再 `bootstrap`）的步骤见 doc 16 §4.1。
+
+### 七个容器被删除后恢复当前版本
+
+适用于已有成功的 `current`，七个容器已被手工删除、原镜像和命名卷仍在的场景。恢复目标是已登记的当前版本。经维护者授权，按「追踪、重试与暂停」暂停自动发布、确认没有在途发布，再以 `iw-runner` 在同一个 Bash 终端持有部署锁执行。工具沿用上节已核验的运维检出。若容器仅停止且仍在，用已核验的原容器按「恢复本次维护前的服务」中的顺序启动。
+
+1. **核对恢复输入。** 要求上次发布已经完成，`phase=ready` 且无待恢复记录。使用 `current` 的快照、原项目名和两份正式 env。快照、原镜像、原卷或必要配置缺失时停止，按实际缺失项恢复。启动 Neo4j 前按 [APOC 文件校验](#apoc-文件校验问题-7已修正) 所述的只读方式核对原插件卷。
+
+   ```bash
+   set -euo pipefail
+   set +x
+   D=/home/iw-runner/insightweave-runtime
+   PROJECT=insightweave-local
+   CODE_ROOT=/home/iw-runner/insightweave-ops/source
+   PYTHON_BIN=/home/iw-runner/.venv-smoke/bin/python
+   TOOL="$CODE_ROOT/deploy/scripts/release_manifest.py"
+   export DOCKER_BIN='docker --context default'
+   export METAWEAVE_ENV_FILE="$D/config/metaweave.env" NL2SQL_ENV_FILE="$D/config/nl2sql.env"
+   export DEPLOY_CONTROL_DIR="$D/control"
+   exec 9>"$D/state/.lock"
+   flock -n 9
+   RID=$("$PYTHON_BIN" -c 'import json,re,sys
+   s=json.load(open(sys.argv[1]))
+   rid=s.get("current") or ""
+   if (s.get("phase") != "ready" or s.get("pending_config_release_id")
+       or "started_services" in s or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", rid)):
+       sys.exit("当前状态不适用整套容器重建")
+   print(rid)' "$D/state/deployment.json")
+   snapshot="$D/releases/$RID"
+   existing=$(docker --context default ps -aq --filter "label=com.docker.compose.project=$PROJECT")
+   test -z "$existing"
+   test -s "$METAWEAVE_ENV_FILE"
+   test -s "$NL2SQL_ENV_FILE"
+   selected=$("$PYTHON_BIN" "$TOOL" load --snapshot "$snapshot" --env-file "$D/deploy.env")
+   mapfile -t settings <<< "$selected"
+   test "${#settings[@]}" -eq 4
+   export METAWEAVE_IMAGE="${settings[0]}" NL2SQL_IMAGE="${settings[1]}" FRONTEND_IMAGE="${settings[2]}"
+   DC=(docker --context default compose --project-directory "$snapshot"
+       -f "${settings[3]}" --env-file "$D/deploy.env" --project-name "$PROJECT")
+   images=$("${DC[@]}" config --images --no-env-resolution)
+   while IFS= read -r image; do
+     docker --context default image inspect "$image" >/dev/null
+   done <<< "$images"
+   volumes=$("${DC[@]}" config --format json --no-env-resolution | "$PYTHON_BIN" -c 'import json,sys
+   config=json.load(sys.stdin)
+   for definition in config["volumes"].values():
+       print(definition["name"])')
+   while IFS= read -r volume; do
+     docker --context default volume inspect "$volume" >/dev/null
+   done <<< "$volumes"
+   "$PYTHON_BIN" "$TOOL" ports --project "$PROJECT"
+   ```
+
+2. **在维护状态重建。** 输入检查和 APOC 核验均通过后，先恢复数据库，再恢复后端、前端和 Attu。启动沿用本地镜像和原卷。
+
+   ```bash
+   : > "$D/control/maintenance"
+   "${DC[@]}" up -d --no-deps --no-build --pull never --wait --wait-timeout 180 postgres neo4j milvus
+   "${DC[@]}" up -d --no-deps --no-build --pull never --wait --wait-timeout 180 metaweave nl2sql
+   "${DC[@]}" up -d --no-deps --no-build --pull never --wait --wait-timeout 180 frontend attu
+   "$PYTHON_BIN" "$TOOL" verify-running --snapshot "$snapshot" --env-file "$D/deploy.env" --project "$PROJECT"
+   "$PYTHON_BIN" "$TOOL" preflight --snapshot "$snapshot" --env-file "$D/deploy.env" --project "$PROJECT"
+   ```
+
+3. **验收后恢复入口。** 核对已有数据可读，包括 PostgreSQL 平台对象、Neo4j 图谱和 Milvus 目标库。复用「[固定操作对象并进入维护](#1-固定操作对象并进入维护)」中的 `control()` 定义，以及「[恢复本次维护前的服务](#4-恢复本次维护前的服务)」中从读取 `backup_token` 开始的两阶段冒烟和入口恢复命令。普通冒烟通过后才释放部署锁，保留 `current` 和 `previous`，再按正常发布流程继续。中途失败保留维护标记并核对失败的服务和已重建的容器。
 
 ### 修改配置（换 LLM key、改业务库连接等）
 
@@ -510,7 +574,7 @@ else
 fi
 ```
 
-本节不改写 current/previous 或复制旧状态回生产。失败时先核验现场，必要时按既有 `rollback <current>` 入口恢复应用；应用 rollback 不恢复数据库或结果文件，不能把它当作数据恢复命令。
+本节不改写 current/previous 或复制旧状态回生产。失败时先核验现场，必要时按 `rollback <current>` 恢复受影响服务；Doc 17.1 的数据库配置恢复也不等于数据恢复或卷迁移，不能把 rollback 当作业务数据恢复命令。
 
 ### 5. 在独立环境恢复备份并验收（尚未演练）
 
@@ -592,6 +656,8 @@ docker images --format '{{.Repository}}:{{.Tag}}' | grep insightweave/ | sort
 # 所以按 releases/<release_id>/manifest.json 里 applications 三项的 image 逐个核对后再删，不按 release_id 成批判断
 # 不按模糊名称匹配、不删数据卷
 ```
+
+Doc 17.1 首次发布验收完成前暂停清理旧快照。首发成功后，先确认重建的 PostgreSQL、Milvus 等容器的文件挂载来自本次登记的快照，再恢复清理。除 `current`、`previous` 外，仍被任一运行容器用作 bind 文件来源的快照也必须保留；Docker Desktop 显示内部映射路径时，结合容器的 Compose 文件路径与挂载定义核对，来源无法确认时保留可能被引用的旧快照。不得只按 release_id 新旧删除仍被挂载的目录。
 
 BuildKit 缓存另行查看（`docker system df`），人工判断后处理，不让日常发布顺便执行全局 prune。
 

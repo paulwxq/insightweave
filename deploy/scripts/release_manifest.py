@@ -17,27 +17,27 @@ import sys
 import tempfile
 import uuid
 from pathlib import Path
+from typing import Any
 
 APPS = ("metaweave", "nl2sql", "frontend")
 BACKENDS = ("metaweave", "nl2sql")
 UPSTREAMS = ("POSTGRES_IMAGE", "NEO4J_IMAGE", "MILVUS_IMAGE", "ATTU_IMAGE")
 UPSTREAM_SERVICES = dict(zip(("postgres", "neo4j", "milvus", "attu"), UPSTREAMS))
-# doc 17 §3.3：普通应用发布不得改动四个基础服务、共享资源和基础服务挂载的资产
-INFRA_ASSETS = (
-    "postgres/01-create-databases.sh",
-    "milvus/embedEtcd.yaml",
-    "milvus/user.yaml",
-)
+# doc 17.1：四个基础服务里前三个是数据库，按服务决定是否重建；替换范围覆盖全部七个服务
+DATABASES = ("postgres", "neo4j", "milvus")
+INFRA_SERVICES = ("postgres", "neo4j", "milvus", "attu")
+SERVICES = (*DATABASES, "attu", *APPS)
+# 快照必然登记的两份文件；其余按 Compose 里相对路径的 bind 挂载收集（doc 17.1 §3.1 第 3 点）
+ALWAYS_FILES = ("compose.yaml", "contract.json")
+DEFAULT_PROJECT = "insightweave-local"
+# doc 17.1 之前登记的快照没有 bind_files：它们只挂载这三份文件
+LEGACY_BIND_FILES = ("postgres/01-create-databases.sh", "milvus/embedEtcd.yaml", "milvus/user.yaml")
+# 运行中容器实际挂载的只读清单：类型|卷名|容器内路径，逐项以分号分隔（deploy.sh 与测试替身共用）
+MOUNTS_FORMAT = "{{range .Mounts}}{{.Type}}|{{.Name}}|{{.Destination}};{{end}}"
 RELEASE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}")
 INPUT_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
-CONFIG_FILES = (
-    "compose.yaml",
-    "contract.json",
-    "postgres/01-create-databases.sh",
-    "milvus/embedEtcd.yaml",
-    "milvus/user.yaml",
-)
+_MISSING = object()
 # 首版固定宿主映射；与 compose.yaml 的五项回环映射共同由契约测试约束。
 HOST_PORTS = (
     ("frontend", 18080, "80/tcp"),
@@ -237,7 +237,7 @@ def _validate_release(
     if not re.fullmatch(r"[0-9a-f]{40}", str(data.get("source_sha", ""))):
         raise ValueError("缺少完整源码 SHA")
     if source_sha is not None and data["source_sha"] != source_sha:
-        raise ValueError(f"候选 source_sha 与本次 checkout 不一致")
+        raise ValueError("候选 source_sha 与本次 checkout 不一致")
     if not contract_version_supported(data.get("deployment_contract_version")):
         raise ValueError("不支持的 deployment_contract_version")
     reused = {}
@@ -380,42 +380,446 @@ def compose_config(compose_file: Path, env_file: Path, project: str) -> dict:
     return rendered
 
 
+def _flatten(value: Any, prefix: str = "") -> dict[str, Any]:
+    """把渲染后的定义摊平成 {路径: 值}：字典按键、列表按下标，便于逐字段比较并给出原因。"""
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            out.update(_flatten(item, f"{prefix}.{key}" if prefix else str(key)))
+        return out
+    if isinstance(value, list):
+        out = {}
+        for index, item in enumerate(value):
+            out.update(_flatten(item, f"{prefix}[{index}]"))
+        return out
+    return {prefix: value}
+
+
+def _changed_paths(before: Any, after: Any) -> list[str]:
+    left, right = _flatten(before), _flatten(after)
+    return sorted(
+        path
+        for path in set(left) | set(right)
+        if left.get(path, _MISSING) != right.get(path, _MISSING)
+    )
+
+
+def _is_file_mount(mount: Any) -> bool:
+    """相对路径文件挂载的唯一定义：规范化渲染里 type 为 bind，源路径不以 /、$、~ 开头。
+
+    宿主绝对路径、变量插值和 ~ 路径照旧排除。短语法里不带 ./ 或 ../ 的名字是命名卷，渲染成 type: volume；
+    长语法写 type: bind 时源路径原样保留（--no-path-resolution），可以是 settings.conf 这样的裸相对路径。
+    """
+    source = str((mount or {}).get("source") or "") if isinstance(mount, dict) else ""
+    return (
+        isinstance(mount, dict)
+        and mount.get("type") == "bind"
+        and bool(source)
+        and not source.startswith(("/", "$", "~"))
+    )
+
+
+def _file_mounts(service: dict | None) -> dict[str, list[str]]:
+    """相对路径文件挂载按规范化源路径分组，保留目标、只读等有效挂载定义。"""
+    out: dict[str, list[str]] = {}
+    for mount in (service or {}).get("volumes") or []:
+        if not _is_file_mount(mount):
+            continue
+        normalized = {**mount, "source": os.path.normpath(str(mount["source"]))}
+        out.setdefault(normalized["source"], []).append(
+            json.dumps(normalized, sort_keys=True, ensure_ascii=False)
+        )
+    return {source: sorted(items) for source, items in out.items()}
+
+
+def _other_mounts(rendered: dict, service: str, project: str) -> list[str]:
+    """文件挂载以外的挂载；命名卷按实际 Docker 卷名比较，别名改名不算换绑。"""
+    definition = (rendered.get("services") or {}).get(service) or {}
+    top = rendered.get("volumes") or {}
+    mounts = []
+    for mount in definition.get("volumes") or []:
+        if _is_file_mount(mount):
+            continue
+        normalized = dict(mount)
+        if mount.get("type") == "volume":
+            source = str(mount.get("source") or "")
+            normalized["source"] = _volume_name(top.get(source), source, project)
+        mounts.append(json.dumps(normalized, sort_keys=True, ensure_ascii=False))
+    return sorted(mounts)
+
+
+# 文本扫描只补充渲染没有给出长格式挂载的服务（测试替身、旧输入），并且只认 ./ 或 ../ 开头的写法：
+# 不带这两个前缀的名字是命名卷，裸相对路径的 bind 只由上面基于渲染的 _is_file_mount 判定。
+_BIND_SHORT = re.compile(r"^\s*-\s+[\"']?(\.{1,2}/[^\s:\"'#]+):")
+_BIND_LONG = re.compile(r"^\s+source:\s+[\"']?(\.{1,2}/[^\s\"'#]+)")
+
+
+def scan_relative_binds(compose_file: Path) -> dict[str, list[str]]:
+    """静态扫描 Compose 文本里各服务 ./ 或 ../ 开头的 bind 挂载源（短语法列表项和长语法的 source）。
+
+    只在渲染没有给出某个服务的长格式挂载时为该服务补充，见 file_mounts。只认 services 下各服务块里的行。
+    """
+    out: dict[str, set[str]] = {}
+    top = service = None
+    in_volumes = False
+    for raw in compose_file.read_text(encoding="utf-8").splitlines():
+        stripped = raw.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(stripped)
+        if indent == 0:
+            top, service = stripped.split(":", 1)[0].strip(), None
+            in_volumes = False
+            continue
+        if top != "services":
+            continue
+        if indent == 2:
+            service = stripped.split(":", 1)[0].strip()
+            in_volumes = False
+            continue
+        if indent == 4:
+            in_volumes = stripped == "volumes:"
+            continue
+        if service is not None and in_volumes:
+            match = _BIND_SHORT.match(raw) or _BIND_LONG.match(raw)
+            if match:
+                out.setdefault(service, set()).add(match.group(1))
+    return {name: sorted(values) for name, values in sorted(out.items())}
+
+
+def _git(*args: str) -> int:
+    return subprocess.run(
+        ["git", *args], capture_output=True, text=True, timeout=60, check=False
+    ).returncode
+
+
+def _git_tracked(base: Path, relative: str) -> bool:
+    """挂载文件须由目标 Git 提交跟踪：索引和 HEAD 里都有它。
+
+    不在 Git 仓库里的目录无从判断，视为已核对：deploy.sh 自己只能在检出里运行
+    （它用 git rev-parse HEAD 取来源提交），两个入口的 Compose 也都来自该检出。
+    """
+    if _git("-C", str(base), "rev-parse", "--show-toplevel") != 0:
+        return True
+    return _git("-C", str(base), "ls-files", "--error-unmatch", "--", relative) == 0 and _git(
+        "-C", str(base), "cat-file", "-e", f"HEAD:./{relative}"
+    ) == 0
+
+
+def _typed_mounts(service: Any) -> list[dict]:
+    """服务规范化定义里的长格式挂载；测试替身和旧输入的渲染可能没有。"""
+    if not isinstance(service, dict):
+        return []
+    return [mount for mount in service.get("volumes") or [] if isinstance(mount, dict) and mount.get("type")]
+
+
+def file_mounts(compose_file: Path, rendered: dict) -> dict[str, dict[str, list[str]]]:
+    """{服务: {源路径: [挂载定义]}}：创建快照和比较定义共用的相对路径文件挂载识别结果。
+
+    以 Compose 规范化渲染为准，由 _is_file_mount 判定。渲染没有给出长格式挂载的服务（测试替身、旧输入，
+    或渲染里没有这个服务）才用文本扫描补充，补上的条目没有挂载定义。源路径都按同一种方式规范化。
+    """
+    services = rendered.get("services") or {}
+    out: dict[str, dict[str, list[str]]] = {
+        name: _file_mounts(service if isinstance(service, dict) else None)
+        for name, service in sorted(services.items())
+    }
+    for name, sources in scan_relative_binds(Path(compose_file)).items():
+        if _typed_mounts(services.get(name)):
+            continue  # 渲染已给出这个服务的长格式挂载，不再看文本
+        mounts = out.setdefault(name, {})
+        for source in sources:
+            mounts.setdefault(os.path.normpath(source), [])
+    return out
+
+
+def _relative_mount_path(base: Path, service: str, source: str) -> str:
+    """相对路径文件挂载源在 Compose 所在目录内的路径（解析符号链接）；创建快照和加载快照共用这一解析。"""
+    path = (base / source).resolve()
+    try:
+        return path.relative_to(base).as_posix()
+    except ValueError:
+        raise ValueError(f"挂载文件路径超出 Compose 所在目录：{service} {source}") from None
+
+
+def collect_mount_files(
+    compose_file: Path, rendered: dict, mounts: dict[str, dict[str, list[str]]] | None = None
+) -> dict[str, list[str]]:
+    """返回 {服务: [相对路径]}：各服务的相对路径文件挂载，识别见 file_mounts（可传入已算好的结果，不重复扫描）。
+
+    逐项校验并点名服务和路径：在 Compose 所在目录内、存在、是可读的普通文件、由目标 Git 提交跟踪。
+    """
+    compose_file = Path(compose_file).resolve()
+    base = compose_file.parent
+    identified = file_mounts(compose_file, rendered) if mounts is None else mounts
+    out: dict[str, list[str]] = {}
+    for name, sources in sorted(identified.items()):
+        paths = []
+        for source in sorted(sources):
+            relative = _relative_mount_path(base, name, source)
+            path = base / relative
+            if not path.exists():
+                raise ValueError(f"挂载文件缺失：{name} {relative}")
+            if not path.is_file():
+                raise ValueError(f"被当作文件挂载的路径不是普通文件（目录或其他）：{name} {relative}")
+            if not os.access(path, os.R_OK):
+                raise ValueError(f"挂载文件不可读：{name} {relative}")
+            if not _git_tracked(base, relative):
+                raise ValueError(f"挂载文件未被目标 Git 提交跟踪：{name} {relative}")
+            paths.append(relative)
+        if paths:
+            out[name] = sorted(set(paths))
+    return out
+
+
+def compose_file_mounts(compose_file: Path, env_file: Path, project: str) -> dict[str, str]:
+    """{相对路径: 服务}：这份 Compose 按规范化渲染实际声明的相对路径文件挂载。
+
+    与创建快照用同一个渲染、同一个识别（file_mounts）和同一个路径解析。加载快照时据此独立确定应存在的文件，
+    不只看清单登记了什么。
+    """
+    compose_file = Path(compose_file).resolve()
+    rendered = compose_config(compose_file, env_file, project)
+    declared: dict[str, str] = {}
+    for service, sources in file_mounts(compose_file, rendered).items():
+        for source in sources:
+            declared.setdefault(_relative_mount_path(compose_file.parent, service, source), service)
+    return declared
+
+
+def snapshot_mount_files(data: dict) -> dict[str, list[str]]:
+    """清单登记的相对路径挂载文件：创建快照时由 file_mounts 识别后登记的 bind_files；旧快照按当时固定的三份。
+
+    加载快照时这是应核对文件的一部分，另一部分按快照内的 Compose 独立确定（compose_file_mounts）。
+    """
+    recorded = data.get("bind_files")
+    out: dict[str, set[str]] = {}
+    if isinstance(recorded, dict):
+        for name, items in recorded.items():
+            out[str(name)] = {str(item) for item in items or []}
+    else:
+        out["-"] = set(LEGACY_BIND_FILES)
+    return {name: sorted(values) for name, values in out.items()}
+
+
+def _volume_name(entry: dict | None, alias: str, project: str) -> str:
+    """命名卷的实际 Docker 卷名：顶层定义给了 name 就用它，否则是 项目名_别名。"""
+    name = (entry or {}).get("name")
+    return str(name) if name else f"{project}_{alias}"
+
+
+def _named_volumes(rendered: dict, service: str, project: str) -> dict[str, str]:
+    """服务引用的持久命名卷：{实际卷名: 容器内挂载点}。宿主提供的运行时挂载（控制目录等）不算。"""
+    out: dict[str, str] = {}
+    top = rendered.get("volumes") or {}
+    definition = (rendered.get("services") or {}).get(service) or {}
+    for mount in definition.get("volumes") or []:
+        if not isinstance(mount, dict) or mount.get("type") != "volume":
+            continue
+        source = str(mount.get("source") or "")
+        if source.startswith(("$", "/", "~", "./", "../")):
+            continue
+        out[_volume_name(top.get(source), source, project)] = str(mount.get("target"))
+    return out
+
+
+def _volume_definition(rendered: dict, actual: str, project: str) -> dict | None:
+    """实际卷名对应的顶层定义，去掉 name：卷别名改名而实际卷名不变时，定义仍然相等。"""
+    for alias, entry in (rendered.get("volumes") or {}).items():
+        if _volume_name(entry, str(alias), project) == actual:
+            return {key: value for key, value in (entry or {}).items() if key != "name"}
+    return None
+
+
+def _network_name(entry: dict | None, alias: str, project: str) -> str:
+    name = (entry or {}).get("name")
+    return str(name) if name else f"{project}_{alias}"
+
+
+def _service_networks(rendered: dict, service: str, project: str) -> dict[str, Any]:
+    """服务连接的实际网络及连接设置；别名改名但实际名称不变时不算有效差异。"""
+    networks = ((rendered.get("services") or {}).get(service) or {}).get("networks")
+    if isinstance(networks, dict):
+        items = networks.items()
+    elif isinstance(networks, list):
+        items = ((item, None) for item in networks)
+    else:
+        items = (("default", None),)
+    top = rendered.get("networks") or {}
+    return {
+        _network_name(top.get(str(alias)), str(alias), project): settings
+        for alias, settings in items
+    }
+
+
+def _network_definitions(rendered: dict, project: str) -> dict[str, dict]:
+    out = {f"{project}_default": {}}
+    for alias, entry in (rendered.get("networks") or {}).items():
+        definition = {key: value for key, value in (entry or {}).items() if key != "name"}
+        out[_network_name(entry, str(alias), project)] = definition
+    return out
+
+
 def compose_changes(
     current: Path, candidate_compose: Path, env_file: Path, project: str
-) -> dict[str, list[str]]:
-    """当前快照与候选的差异：infra（基础服务或服务集合）、apps（应用服务）、shared（顶层共享资源）、assets（基础服务挂载资产）。
+) -> dict[str, Any]:
+    """doc 17.1 §3.1：当前快照与候选按服务比较，返回三部分。
 
-    candidate_compose 是实际指定的候选 Compose 文件本身，可以不叫 compose.yaml。与快照登记
-    （create_snapshot）一样先解析符号链接，再用真实文件所在的目录作为项目目录和挂载资产的基准：
-    登记的是哪一份文件、哪一处资产，比较就核对哪一份。
+    changed     {服务: [原因]}      规范化定义有变化的服务：字段路径、文件挂载的新增/移除/内容变化、挂载定义、网络连接
+    mount_files {服务: [相对路径]}  候选里的文件挂载（已逐项校验），只有引用它们的服务因此进入替换范围
+    blocked     [dict]              不能随普通发布生效的变化：服务集合、基础服务的 image 字段、
+                                     现有持久卷的换绑/移除/挂载点/定义变化、现有网络的定义变化
+    顶层 volumes 和 networks 沿每个服务的引用解析成实际名称，差异归到引用它的服务；共享锚点按展开后的定义计算。
+    候选就是实际指定的 Compose 文件本身（可以不叫 compose.yaml）。与快照登记（create_snapshot）一样先解析
+    符号链接，文件挂载按真实文件所在的目录核对。
     """
     current = Path(current)
     candidate_compose = Path(candidate_compose).resolve()
-    before = compose_config((current / "compose.yaml").resolve(), env_file, project)
+    current_compose = (current / "compose.yaml").resolve()
+    before = compose_config(current_compose, env_file, project)
     after = compose_config(candidate_compose, env_file, project)
-    candidate = candidate_compose.parent
-    hashes = read_json(current / "manifest.json").get("config_hashes", {})
-    infra, apps = [], []
-    for name in sorted(set(before["services"]) | set(after["services"])):
-        # 服务集合的变化（新增或删掉服务）一律按基础服务变化处理：普通应用发布不改变服务集合
-        if before["services"].get(name) != after["services"].get(name):
-            both = name in before["services"] and name in after["services"]
-            (apps if both and name in APPS else infra).append(name)
+    before_services, after_services = before["services"], after["services"]
+    # 文件挂载的识别与快照登记（create_snapshot）共用 file_mounts，两边各算一次
+    old_file_mounts = file_mounts(current_compose, before)
+    new_file_mounts = file_mounts(candidate_compose, after)
+    blocked: list[dict[str, str]] = []
+    for name in sorted(set(before_services) ^ set(after_services)):
+        state = "新增" if name in after_services else "删除"
+        blocked.append(
+            {
+                "kind": "service_set",
+                "service": name,
+                "detail": f"服务集合变化（{state} {name}）；普通发布只处理现有的七个服务",
+            }
+        )
+    for name in INFRA_SERVICES:
+        if name in before_services and name in after_services:
+            old_image = (before_services[name] or {}).get("image") if isinstance(before_services[name], dict) else None
+            new_image = (after_services[name] or {}).get("image") if isinstance(after_services[name], dict) else None
+            if old_image != new_image:
+                blocked.append(
+                    {
+                        "kind": "image",
+                        "service": name,
+                        "detail": f"基础服务的 Compose image 字段变化：{name} {old_image} → {new_image}；镜像升级走维护流程",
+                    }
+                )
+    changed: dict[str, list[str]] = {}
+    for name in sorted(set(before_services) & set(after_services)):
+        left = before_services[name] if isinstance(before_services[name], dict) else {}
+        right = after_services[name] if isinstance(after_services[name], dict) else {}
+        reasons = [
+            f"字段 {path}"
+            for path in _changed_paths(
+                {key: value for key, value in left.items() if key not in ("volumes", "networks")},
+                {key: value for key, value in right.items() if key not in ("volumes", "networks")},
+            )
+        ]
+        old_mounts = old_file_mounts.get(name, {})
+        new_mounts = new_file_mounts.get(name, {})
+        old_files, new_files = set(old_mounts), set(new_mounts)
+        for source in sorted(old_files | new_files):
+            if source not in new_files:
+                reasons.append(f"挂载 {source}（移除）")
+            elif source not in old_files:
+                reasons.append(f"挂载 {source}（新增）")
+            else:
+                if old_mounts.get(source, []) != new_mounts.get(source, []):
+                    reasons.append(f"挂载定义 {source}")
+                if file_hash(current / source) != file_hash(candidate_compose.parent / source):
+                    reasons.append(f"文件 {source}")
+        if _other_mounts(before, name, project) != _other_mounts(after, name, project):
+            reasons.append("挂载定义")
+        if _service_networks(before, name, project) != _service_networks(after, name, project):
+            reasons.append("网络连接")
+        if reasons:
+            changed[name] = reasons
+        old_volumes = _named_volumes(before, name, project)
+        new_volumes = _named_volumes(after, name, project)
+        for volume, target in sorted(old_volumes.items()):
+            if volume not in new_volumes:
+                blocked.append(
+                    {
+                        "kind": "volume",
+                        "service": name,
+                        "detail": f"现有持久卷被换绑或移除：{name} 的 {volume}（{target}）在目标配置里不再挂载",
+                    }
+                )
+            elif new_volumes[volume] != target:
+                blocked.append(
+                    {
+                        "kind": "volume",
+                        "service": name,
+                        "detail": f"现有持久卷的挂载点变化：{name} 的 {volume} {target} → {new_volumes[volume]}",
+                    }
+                )
+            elif _volume_definition(before, volume, project) != _volume_definition(
+                after, volume, project
+            ):
+                blocked.append(
+                    {
+                        "kind": "volume",
+                        "service": name,
+                        "detail": f"现有持久卷的驱动或选项变化：{name} 引用的 {volume}",
+                    }
+                )
+        after_networks = _network_definitions(after, project)
+        for network in _service_networks(before, name, project):
+            if network not in after_networks or _network_definitions(before, project)[network] != after_networks[network]:
+                blocked.append(
+                    {
+                        "kind": "network",
+                        "service": name,
+                        "detail": f"现有网络的定义变化（名称、驱动或地址分配）：{name} 引用的 {network}",
+                    }
+                )
     return {
-        "infra": infra,
-        "apps": apps,
-        "shared": sorted(
-            key
-            for key in set(before) | set(after)
-            if key != "services" and before.get(key) != after.get(key)
-        ),
-        "assets": [
-            name
-            for name in INFRA_ASSETS
-            if not (candidate / name).is_file()
-            or file_hash(candidate / name) != hashes.get(name)
-        ],
+        "changed": changed,
+        "mount_files": collect_mount_files(candidate_compose, after, new_file_mounts),
+        "blocked": blocked,
     }
+
+
+def plugin_volume(rendered: dict, project: str) -> str | None:
+    """Neo4j 的 /plugins 实际挂载的卷名；部署脚本的 APOC 核验用的是固定的那个名字。"""
+    for mount in ((rendered.get("services") or {}).get("neo4j") or {}).get("volumes") or []:
+        if isinstance(mount, dict) and mount.get("target") == "/plugins" and mount.get("type") == "volume":
+            source = str(mount.get("source") or "")
+            return _volume_name((rendered.get("volumes") or {}).get(source), source, project)
+    return None
+
+
+def running_volume_problem(
+    compose: list[str], project: str, rendered: dict, service: str
+) -> str | None:
+    """正在运行的容器实际使用的持久卷须与 current 一致；没有运行中的容器时不核对（由其余预检处理）。"""
+    expected = _named_volumes(rendered, service, project)
+    if not expected:
+        return None
+    cid = running_container(compose, service)
+    if not cid:
+        return None
+    mounts: set[tuple[str, ...]] = set()
+    for item in docker("inspect", "--format", MOUNTS_FORMAT, cid).split(";"):
+        parts = item.split("|")
+        if len(parts) == 3:
+            mounts.add(tuple(parts))
+    for volume, target in sorted(expected.items()):
+        if ("volume", volume, target) not in mounts:
+            return f"正在运行的 {service} 容器实际使用的卷与 current 不符：{volume} → {target}"
+    return None
+
+
+def stop_timeout_seconds(service: dict | None) -> int | None:
+    """服务声明的 stop_grace_period 折成整秒（向上取整）；没有声明返回 None。"""
+    text = str((service or {}).get("stop_grace_period") or "")
+    if not text:
+        return None
+    pieces = re.findall(r"(\d+(?:\.\d+)?)(ms|h|m|s)", text)
+    if not pieces or re.sub(r"(\d+(?:\.\d+)?)(ms|h|m|s)", "", text).strip():
+        raise ValueError(f"stop_grace_period 无法解析：{text}")
+    total = sum(float(number) * {"h": 3600, "m": 60, "s": 1, "ms": 0.001}[unit] for number, unit in pieces)
+    return max(1, int(-(-total // 1)))
 
 
 def verify_local_images(data: dict) -> None:
@@ -460,13 +864,27 @@ def file_hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def load_snapshot(path: Path, env_file: Path) -> dict:
+def load_snapshot(path: Path, env_file: Path, project: str = DEFAULT_PROJECT) -> dict:
     data = read_json(path / "manifest.json")
     _validate_release(data, path.name, None, what="快照")
     hashes = data.get("config_hashes")
-    if not isinstance(hashes, dict) or set(hashes) != set(CONFIG_FILES):
+    if not isinstance(hashes, dict):
         raise ValueError("快照相对配置文件不完整")
-    for name, expected in hashes.items():
+    # doc 17.1 §3.1：应核对的文件 = Compose、契约，清单登记的 bind_files，再加上按快照内的 Compose 独立确定的相对路径
+    # 文件挂载。后者与创建快照用同一个渲染和识别，不只信清单：清单漏登某个声明时，照样要求它的条目、文件和哈希。
+    required = set(ALWAYS_FILES) | set(compose_file_mounts(path / "compose.yaml", env_file, project))
+    required |= {name for names in snapshot_mount_files(data).values() for name in names}
+    if set(hashes) != required:
+        missing = sorted(required - set(hashes))
+        extra = sorted(set(hashes) - required)
+        raise ValueError(
+            "快照相对配置文件不完整"
+            + (f"，缺少 {', '.join(missing)}" if missing else "")
+            + (f"，多出 {', '.join(extra)}" if extra else "")
+        )
+    for name, expected in sorted(hashes.items()):
+        if not (path / name).is_file():
+            raise ValueError(f"快照配置文件缺失：{name}")
         if file_hash(path / name) != expected:
             raise ValueError(f"快照配置哈希不匹配：{name}")
     if not contract_version_supported(
@@ -491,15 +909,23 @@ def create_snapshot(args: argparse.Namespace) -> None:
         read_json(source / "contract.json").get("deployment_contract_version")
     ):
         raise ValueError("当前配置契约不支持")
+    # doc 17.1 §3.1 第 3 点：从 Compose 的声明收集文件挂载（以规范化渲染为准，见 file_mounts），
+    # 逐项校验后按原相对路径复制并登记；归属它的服务记在清单的 bind_files 里，加载时按这份登记核对。
+    mounts = collect_mount_files(
+        compose_file, compose_config(compose_file, args.env_file, args.project)
+    )
+    names = sorted({name for names in mounts.values() for name in names})
     sources = {
-        name: compose_file if name == "compose.yaml" else source / name
-        for name in CONFIG_FILES
+        "compose.yaml": compose_file,
+        "contract.json": source / "contract.json",
+        **{name: source / name for name in names},
     }
-    data["config_hashes"] = {name: file_hash(path) for name, path in sources.items()}
+    data["config_hashes"] = {name: file_hash(path) for name, path in sorted(sources.items())}
+    data["bind_files"] = mounts
     data["upstream_images"] = upstream_images(args.env_file)
     destination = args.releases_dir / args.release_id
     if destination.exists():
-        if load_snapshot(destination, args.env_file) != data:
+        if load_snapshot(destination, args.env_file, args.project) != data:
             raise ValueError("已有快照与本次输入不一致，拒绝覆盖")
         return
     args.releases_dir.mkdir(parents=True, exist_ok=True)
@@ -591,7 +1017,32 @@ def run_check_container(
             print(f"检查容器清理受阻，请核对：{probe}", file=sys.stderr)
 
 
-def run_infra_check(compose: list[str], project: str, *, timeout: float = 60) -> None:
+# 只核对一个数据库（手工恢复后的交接）：在应用网络上的一次性检查容器里，复用 smoke.py 里对应的只读检查器。
+# smoke.py 是两个后端镜像的构建输入，不为这个入口改它。
+_ONLY_CHECK = (
+    "from deploy.scripts.smoke import build_default_infra_checkers; "
+    "build_default_infra_checkers()[{database!r}]()"
+)
+
+
+def run_infra_check(
+    compose: list[str], project: str, *, timeout: float = 60, only: str | None = None
+) -> None:
+    if only is not None:
+        if only not in DATABASES:
+            raise ValueError(f"未知数据库：{only}")
+        result = run_check_container(
+            compose,
+            project,
+            "metaweave",
+            ["-c", _ONLY_CHECK.format(database=only)],
+            kind=f"infra-{only}",
+            timeout=timeout,
+        )
+        if result.returncode:
+            # 与下面的整套检查一样，只报告失败组件，不回显原始异常/凭据。
+            raise ValueError(f"基础设施预检失败：{only}")
+        return
     result = run_check_container(
         compose,
         project,
@@ -635,8 +1086,15 @@ def preflight(
     project: str,
     allow_missing: bool,
     require_open: bool = False,
+    skip: tuple[str, ...] = (),
 ) -> None:
+    skipped = set(skip)
+    unknown = skipped - set(SERVICES)
+    if unknown:
+        raise ValueError(f"跳过预检的服务未知：{', '.join(sorted(unknown))}")
     for service, key in UPSTREAM_SERVICES.items():
+        if service in skipped:
+            continue
         cid = running_container(compose, service)
         if not cid or docker("inspect", "--format", "{{.Image}}", cid) != docker(
             "image", "inspect", "--format", "{{.Id}}", data["upstream_images"][key]
@@ -646,6 +1104,8 @@ def preflight(
         ("metaweave", 8001, "/api/_deploy"),
         ("nl2sql", 8008, "/api/v2/_deploy"),
     ):
+        if service in skipped:
+            continue
         if not running_container(compose, service):
             if allow_missing:
                 continue
@@ -670,6 +1130,8 @@ def preflight(
         if require_open and state["maintaining"]:
             raise ValueError(f"后端仍处于维护：{service}")
     for service, code in TARGET_CONFIG_CHECKS.items():
+        if service in skipped:
+            continue
         result = run_check_container(
             compose,
             project,
@@ -680,7 +1142,17 @@ def preflight(
         )
         if result.returncode:
             raise ValueError(f"目标配置预检失败：{service}")
-    run_infra_check(compose, project)
+    compose_file = Path(compose[compose.index("-f") + 1])
+    env_file = Path(compose[compose.index("--env-file") + 1])
+    rendered = compose_config(compose_file, env_file, project)
+    for service in SERVICES:
+        if service in skipped:
+            continue
+        problem = running_volume_problem(compose, project, rendered, service)
+        if problem:
+            raise ValueError(problem)
+    if not skipped.intersection(DATABASES):
+        run_infra_check(compose, project)
 
 
 def main() -> int:
@@ -717,6 +1189,15 @@ def main() -> int:
     )
     difference.add_argument("--env-file", type=Path, required=True)
     difference.add_argument("--project", required=True)
+    timeout = sub.add_parser("stop-timeout")
+    timeout.add_argument("--compose-file", type=Path, required=True)
+    timeout.add_argument("--env-file", type=Path, required=True)
+    timeout.add_argument("--project", required=True)
+    timeout.add_argument("--service", choices=DATABASES, required=True)
+    plugin = sub.add_parser("plugin-volume")
+    plugin.add_argument("--compose-file", type=Path, required=True)
+    plugin.add_argument("--env-file", type=Path, required=True)
+    plugin.add_argument("--project", required=True)
     snapshot = sub.add_parser("snapshot")
     snapshot.add_argument("--release-id", required=True)
     snapshot.add_argument("--source-sha", required=True)
@@ -724,17 +1205,27 @@ def main() -> int:
     snapshot.add_argument("--compose-file", type=Path, required=True)
     snapshot.add_argument("--releases-dir", type=Path, required=True)
     snapshot.add_argument("--env-file", type=Path, required=True)
-    for command in ("load", "verify-running", "preflight"):
+    snapshot.add_argument("--project", default=DEFAULT_PROJECT)
+    for command in ("load", "verify-running", "preflight", "infra", "mounts"):
         action = sub.add_parser(command)
         action.add_argument("--snapshot", type=Path, required=True)
         action.add_argument("--env-file", type=Path, required=True)
         if command != "load":
             action.add_argument("--project", required=True)
+        else:
+            # load 的现有调用者不传项目名；它只用于规范化渲染快照 Compose，不影响相对路径 bind 的识别
+            action.add_argument("--project", default=DEFAULT_PROJECT)
         if command == "verify-running":
             action.add_argument("--backends-only", action="store_true")
+            action.add_argument(
+                "--only", choices=APPS, help="只核验这一个应用的运行身份（doc 17.1 §3.3 同版本恢复时逐个应用判断）"
+            )
         if command == "preflight":
             action.add_argument("--allow-missing-backends", action="store_true")
             action.add_argument("--require-open-backends", action="store_true")
+            action.add_argument("--skip-services", default="", help="恢复时已开始重建、允许缺失的服务，逗号分隔")
+        if command == "infra":
+            action.add_argument("--only", choices=DATABASES, help="只核对这一个数据库（手工恢复后的交接）")
     args = parser.parse_args()
     try:
         if args.command == "active":
@@ -794,24 +1285,33 @@ def main() -> int:
             create_snapshot(args)
         elif args.command == "check-candidate":
             check_candidate(args)
+        elif args.command == "stop-timeout":
+            rendered = compose_config(args.compose_file, args.env_file, args.project)
+            service = (rendered.get("services") or {}).get(args.service)
+            if not isinstance(service, dict):
+                raise ValueError(f"Compose 中没有服务：{args.service}")
+            seconds = stop_timeout_seconds(service)
+            print("" if seconds is None else seconds)
+        elif args.command == "plugin-volume":
+            rendered = compose_config(args.compose_file, args.env_file, args.project)
+            volume = plugin_volume(rendered, args.project)
+            if not volume:
+                raise ValueError("Neo4j 的 /plugins 未挂载命名卷")
+            print(volume)
         elif args.command == "compose-diff":
             difference = compose_changes(
                 args.current, args.candidate, args.env_file, args.project
             )
-            blocked = difference["infra"] + difference["shared"] + difference["assets"]
-            if blocked:
+            if difference["blocked"]:
                 raise ValueError(
-                    "基础服务的定义、服务集合、共享资源或挂载资产发生变化，退出普通应用发布："
-                    + "、".join(blocked)
-                    + "。涉及基础服务的改动须走单独授权的维护流程；误合并时用纠正 PR "
-                    "把这些输入恢复成 current 快照的内容，保留可独立发布的应用改动"
+                    "；".join(item["detail"] for item in difference["blocked"])
                 )
-            print("APPS_CHANGED=" + ",".join(difference["apps"]))
+            print(json.dumps(difference, ensure_ascii=False, sort_keys=True))
         else:
             path = args.snapshot.resolve()
-            data = load_snapshot(path, args.env_file)
+            data = load_snapshot(path, args.env_file, args.project)
             # 一次性检查和运行身份核验都让 Compose 按目标快照插值，不用 deploy.env 或调用方环境里可能缺失、过期的标签
-            if args.command in ("preflight", "verify-running"):
+            if args.command in ("preflight", "verify-running", "infra", "mounts"):
                 use_snapshot_images(data)
             if args.command == "load":
                 for app in APPS:
@@ -835,10 +1335,28 @@ def main() -> int:
                     args.project,
                     args.allow_missing_backends,
                     args.require_open_backends,
+                    tuple(filter(None, args.skip_services.split(","))),
                 )
+            elif args.command == "mounts":
+                compose = [
+                    "compose", "--project-directory", str(path), "-f", str(path / "compose.yaml"),
+                    "--env-file", str(args.env_file), "--project-name", args.project,
+                ]
+                rendered = compose_config(path / "compose.yaml", args.env_file, args.project)
+                for service in SERVICES:
+                    problem = running_volume_problem(compose, args.project, rendered, service)
+                    if problem:
+                        raise ValueError(problem)
+            elif args.command == "infra":
+                compose = [
+                    "compose", "--project-directory", str(path), "-f", str(path / "compose.yaml"),
+                    "--env-file", str(args.env_file), "--project-name", args.project,
+                ]
+                run_infra_check(compose, args.project, only=getattr(args, "only", None))
             else:
                 # --backends-only：doc 17 §3.3 发布前只核验两个后端的运行身份，前端由发布脚本按目标镜像判断
-                for app in BACKENDS if args.backends_only else APPS:
+                # --only：doc 17.1 §3.3 同版本恢复时逐个应用核验，只把身份不符、缺失或无法确认的应用纳入恢复
+                for app in (args.only,) if args.only else (BACKENDS if args.backends_only else APPS):
                     cid = docker(
                         "compose",
                         "--project-directory",
