@@ -267,6 +267,11 @@ case "$(basename "$0")" in
         context="${@: -1}"
         echo "context git=$([ -d "$context/.git" ] && echo yes || echo no) local_only=$(cd "$context" && find . -name local-only.txt | wc -l) dockerfile=$(basename -- "${@: -4}")" | sed "s#^#$PWD|#" >> "$CI_PROBE_CALLS"
         exit "${CI_BUILD_EXIT:-47}" ;;
+      compose)
+        # 快照登记需要规范化渲染；静态 bind 扫描仍读取真实 Compose 文件。
+        if [[ " $* " == *" config "* ]] && [[ " $* " == *"--format json"* ]]; then
+          echo '{"services":{}}'
+        fi ;;
       exec)  # 候选探测容器里：控制状态查询和前端 HTTP 探测成功；其余检查在 CI_PRECHECK_FAIL=1 时失败
         if [[ " $* " == *"/_deploy/state"* ]]; then
           echo '{"deployment_contract_version":1,"maintaining":false,"active":0}'
@@ -1127,6 +1132,17 @@ class TestComposeSevenServices:
         assert any(v.endswith(":/var/lib/postgresql") for v in volumes)
         health = svc["healthcheck"]["test"]
         assert any("pg_isready" in part for part in health)
+
+    @pytest.mark.parametrize(
+        ("name", "minimum_seconds"),
+        [("postgres", 60), ("neo4j", 60), ("milvus", 30)],
+    )
+    def test_database_stop_grace_period_covers_measured_shutdown(self, name, minimum_seconds):
+        value = _compose()["services"][name].get("stop_grace_period")
+        assert isinstance(value, str) and value.endswith("s"), f"{name} 缺少停止宽限期"
+        assert int(value[:-1]) >= minimum_seconds, (
+            f"{name} 停止宽限期 {value} 低于实测下限 {minimum_seconds}s"
+        )
 
     def test_backends_graceful_shutdown_and_gate_mount(self):
         services = _compose()["services"]

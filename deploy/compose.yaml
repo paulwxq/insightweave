@@ -22,6 +22,7 @@ services:
     image: ${POSTGRES_IMAGE}
     platform: linux/amd64
     restart: unless-stopped
+    stop_grace_period: 60s
     environment:
       <<: *proxy-cleared
       POSTGRES_USER: ${POSTGRES_USER:?deploy.env 需提供 POSTGRES_USER}
@@ -48,9 +49,11 @@ services:
     image: ${NEO4J_IMAGE}
     platform: linux/amd64
     restart: unless-stopped
+    stop_grace_period: 60s
     environment:
       <<: *proxy-cleared
       NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:?deploy.env 需提供 NEO4J_PASSWORD}
+      NEO4J_dbms_usage__report_enabled: "false"
       # APOC 由启动前的插件卷离线提供（13.1 §2.2），禁止入口在线安装
       NEO4J_PLUGINS: ""
       NEO4J_dbms_security_procedures_unrestricted: "apoc.*"
@@ -75,6 +78,7 @@ services:
     image: ${MILVUS_IMAGE}
     platform: linux/amd64
     restart: unless-stopped
+    stop_grace_period: 30s
     # 官方内嵌脚本机制（doc 13 §3.1；任务 1 实测采用）
     security_opt:
       - seccomp:unconfined

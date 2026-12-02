@@ -44,8 +44,17 @@ case "$1" in
     [ "$DEPLOY_PORT_QUERY_FAIL" = 1 ] && exit 8
     printf 'port-frontend\nport-attu\nport-neo4j\nport-postgres\n'; exit 0 ;;
   image)
+    if [ "${@: -1}" = "insightweave/nl2sql:R0" ] && [ -n "${DEPLOY_IMAGE_ID_NL2SQL:-}" ]; then
+      echo "$DEPLOY_IMAGE_ID_NL2SQL"; exit 0
+    fi
+    if [ "${@: -1}" = "a@1" ] && [ -n "${DEPLOY_IMAGE_ID_ATTU:-}" ]; then
+      echo "$DEPLOY_IMAGE_ID_ATTU"; exit 0
+    fi
     echo "sha256:$(printf '%s' "${@: -1}" | sha256sum | cut -d' ' -f1)"; exit 0 ;;
   inspect)
+    if [ "$3" = "{{.Config.StopTimeout}}" ]; then
+      echo "${DEPLOY_OLD_STOP_TIMEOUT:-1}"; exit 0
+    fi
     if [[ "$3" == *".NetworkSettings.Ports"* ]]; then
       /usr/bin/python3 - <<'PY'
 import json, os
@@ -58,6 +67,9 @@ for service, mappings in ports.items():
                       "ports": {key: [{"HostIp": "127.0.0.1", "HostPort": str(value)}] for key, value in mappings.items()}}))
 PY
       exit 0
+    fi
+    if [[ "$3" == *'{{range .Mounts}}{{.Type}}|'* ]]; then
+      echo "${DEPLOY_NAMED_MOUNTS:-volume|insightweave-local_neo4j-plugins|/plugins;}"; exit 0
     fi
     if [[ "$3" == *".Mounts"* ]]; then
       echo "${DEPLOY_PLUGIN_MOUNT:-volume:insightweave-local_neo4j-plugins}"; exit 0
@@ -73,9 +85,15 @@ PY
       app="${4##*-}"
       case "$app" in
         postgres|neo4j|milvus|attu)
+          [ "$app" != attu ] || [ -z "${DEPLOY_IMAGE_ID_ATTU:-}" ] || { echo "$DEPLOY_IMAGE_ID_ATTU"; exit 0; }
           case "$app" in postgres) ref=p@1 ;; neo4j) ref=n@1 ;; milvus) ref=m@1 ;; attu) ref=a@1 ;; esac
           [ "$DEPLOY_WRONG_UPSTREAM" = "$app" ] && ref=wrong
           echo "sha256:$(printf '%s' "$ref" | sha256sum | cut -d' ' -f1)"; exit 0 ;;
+      esac
+      case "$app" in
+        metaweave) [ -z "${DEPLOY_IMAGE_ID_METAWEAVE:-}" ] || { echo "$DEPLOY_IMAGE_ID_METAWEAVE"; exit 0; } ;;
+        nl2sql) [ -z "${DEPLOY_IMAGE_ID_NL2SQL:-}" ] || { echo "$DEPLOY_IMAGE_ID_NL2SQL"; exit 0; } ;;
+        attu) [ -z "${DEPLOY_IMAGE_ID_ATTU:-}" ] || { echo "$DEPLOY_IMAGE_ID_ATTU"; exit 0; } ;;
       esac
       rid=$(cat "$DEPLOY_ROOT/.live-$app" 2>/dev/null || echo R0)
       if [ "$DEPLOY_WRONG_IMAGE" = 1 ] && [ "$app" = nl2sql ]; then
@@ -117,7 +135,12 @@ if [ "$1" = "compose" ]; then
       for arg in "$@"; do [ "$prev" = -f ] && file="$arg"; prev="$arg"; done
       exec /usr/bin/python3 "$DEPLOY_COMPOSE_RENDER" "$file" ;;
     *" run "*)
-      if [[ "$ALL" == *"--scope infra"* ]]; then echo "infra $ALL" >> "$LOG"; else echo "config $ALL" >> "$LOG"; fi
+      if [[ "$ALL" == *"--scope infra"* || "$ALL" == *"build_default_infra_checkers"* ]]; then echo "infra $ALL" >> "$LOG"; else echo "config $ALL" >> "$LOG"; fi
+      # 应用网络上的独立数据库检查器（复用 smoke.py）：DEPLOY_DB_CHECK_FAIL=<数据库> 时该项失败
+      if [[ "$ALL" == *"build_default_infra_checkers"* ]] && [ -n "${DEPLOY_DB_CHECK_FAIL:-}" ] \
+         && [[ "$ALL" == *"$DEPLOY_DB_CHECK_FAIL']()"* ]]; then
+        echo "$DEPLOY_DB_CHECK_FAIL: unavailable" >&2; exit 8
+      fi
       if [ "$DEPLOY_TARGET_CONFIG_FAIL" = 1 ] && [[ "$ALL" == *"load_base_db_agent_config"* ]]; then
         echo 'private configuration details' >&2; exit 8
       fi
@@ -126,6 +149,11 @@ if [ "$1" = "compose" ]; then
       echo 'infra passed'; exit 0 ;;
     *" exec "*)
       echo "exec $ALL" >> "$LOG"
+      # 与真实的 docker compose exec 一致：容器不存在时直接失败
+      exec_service="${ALL#exec -T }"; exec_service="${exec_service%% *}"
+      if [[ " $DEPLOY_ABSENT_SERVICES $DEPLOY_ABSENT_SERVICE " == *" $exec_service "* ]] && [ ! -f "$DEPLOY_ROOT/.live-$exec_service" ]; then
+        echo "service \"$exec_service\" is not running" >&2; exit 1
+      fi
       case "$ALL" in
         *"_deploy/state"*)
           if [ -n "$DEPLOY_CONTROL_FAIL_SERVICE" ] && [[ "$ALL" == *"exec -T $DEPLOY_CONTROL_FAIL_SERVICE "* ]]; then exit 8; fi
@@ -156,6 +184,67 @@ if [ "$1" = "compose" ]; then
             fi
           done ;;
         *"init_platform"*|*"smoke.py"*|*"nginx"*|*"01-create-databases"*) : ;;
+        *)
+          # 容器里发出的 HTTP 读取（curl，或 Attu 的 Node 脚本）：按 URL 给出响应，与在哪个容器里发无关
+          if [[ "$ALL" == *" curl "* || "$ALL" == *"node:http"* ]]; then
+            if [ "$DEPLOY_DEPENDENCY_FAIL" = 1 ]; then printf '{}\n500 0.01\n'; exit 0; fi
+            case "$ALL" in
+              *"/api/data-sources"*)
+                # DEPLOY_NO_SOURCES=1：新栈没有登记业务源，成功返回空列表
+                if [ "$DEPLOY_NO_SOURCES" = 1 ]; then printf '{"items":[]}\n200 0.01\n'; exit 0; fi
+                # 登记表里的一项：活跃、有过发布运行（DEPLOY_SOURCE_INACTIVE=1 时是一条停用的源）
+                if [ "$DEPLOY_SOURCE_INACTIVE" = 1 ]; then
+                  printf '{"items":[{"source_id":"db_src_1","is_active":false,"last_published_at":"2098-01-01T00:00:00+00:00"}]}\n200 0.01\n'; exit 0
+                fi
+                body='{"items":[{"source_id":"db_src_1","is_active":true,"last_published_at":"2098-01-01T00:00:00+00:00"}]}' ;;
+              *"/api/v2/sessions?limit=1"*) body='{"data":{"total_all":0}}' ;;
+              *"/readiness"*)
+                # DEPLOY_SOURCE_INACTIVE=1：与真实的 NL2SQL 一致，对停用的源以 409 拒绝，不读目标数据库
+                if [ "$DEPLOY_SOURCE_INACTIVE" = 1 ]; then printf '{"code":409,"message":"登记源已停用"}\n409 0.01\n'; exit 0; fi
+                # DEPLOY_SOURCE_FAILED_PUBLISH=1：源活跃、有过发布运行，但只有失败的发布。与真实的 NL2SQL 一致，
+                # readiness 在读目标数据库之前就以 knowledge_missing 返回
+                if [ "$DEPLOY_SOURCE_FAILED_PUBLISH" = 1 ]; then
+                  printf '{"data":{"checked_at":"2099-01-01T00:00:00+00:00","checks":[{"name":"registry","required":true,"state":"pass"},{"name":"publish_records","required":true,"state":"fail","error_code":"knowledge_missing"}]}}\n503 0.01\n'; exit 0
+                fi
+                # DEPLOY_READINESS_CACHE=30（配合模拟时钟）：像真实的 NL2SQL 一样按数据源缓存 ready 的完整检查结果。
+                # 没过期就返回上一次的 checked_at、不读目标数据库；过期才做真实检查并重新缓存。缓存不区分数据库。
+                # “现在”与 date 替身同一个模拟时钟（固定起点 1796200000 + 偏移）。
+                if [ -n "${DEPLOY_READINESS_CACHE:-}" ]; then
+                  now=$(( 1796200000 + $(cat "$DEPLOY_CLOCK_FILE" 2>/dev/null || echo 0) ))
+                  cached=$(cat "$DEPLOY_ROOT/.readiness-cache" 2>/dev/null || echo 0)
+                  if [ "$cached" -gt 0 ] && [ $((now - cached)) -le "$DEPLOY_READINESS_CACHE" ]; then
+                    echo "readiness cache hit age=$((now - cached))" >> "$LOG"
+                    checked=$(/usr/bin/date -u -d "@$cached" '+%Y-%m-%dT%H:%M:%SZ')
+                  else
+                    echo "readiness real check" >> "$LOG"
+                    echo "$now" > "$DEPLOY_ROOT/.readiness-cache"
+                    checked=$(/usr/bin/date -u -d "@$now" '+%Y-%m-%dT%H:%M:%SZ')
+                  fi
+                  printf '{"data":{"checked_at":"%s","checks":[{"name":"rel_graph","state":"pass"},{"name":"table_schema","state":"pass"}]}}\n200 0.01\n' "$checked"
+                  exit 0
+                fi
+                if [ "$DEPLOY_READINESS_FAIL" = 1 ]; then
+                  printf '{"data":{"checked_at":"2099-01-01T00:00:00+00:00","checks":[{"name":"rel_graph","state":"fail"},{"name":"table_schema","state":"fail"}]}}\n200 0.01\n'; exit 0
+                fi
+                body='{"data":{"checked_at":"2099-01-01T00:00:00+00:00","checks":[{"name":"rel_graph","state":"pass"},{"name":"table_schema","state":"pass"}]}}' ;;
+              *"/milvus/connect"*) body='{"data":{"clientId":"test-client"}}' ;;
+              *"/collections/names"*)
+                # DEPLOY_ATTU_EMPTY=1：没有写入过集合，成功返回空列表
+                if [ "$DEPLOY_ATTU_EMPTY" = 1 ]; then printf '{"data":[]}\n200 0.01\n'; exit 0; fi
+                # DEPLOY_ATTU_EMPTY_AFTER_UP=1：基线里有集合，第一次 up 之后读到的是空列表（与基线不符）
+                if [ -f "$DEPLOY_ROOT/.attu-emptied" ]; then printf '{"data":[]}\n200 0.01\n'; exit 0; fi
+                body='{"data":["known_collection"]}' ;;
+              *) body='{}' ;;
+            esac
+            printf '%s\n200 0.01\n' "$body"; exit 0
+          fi
+          # 新容器里复用 smoke.py 的只读检查器：DEPLOY_DB_CHECK_FAIL=<数据库> 时失败
+          if [[ "$ALL" == *"build_default_infra_checkers"* ]]; then
+            if [ -n "${DEPLOY_DB_CHECK_FAIL:-}" ] && [[ "$ALL" == *"$DEPLOY_DB_CHECK_FAIL']()"* ]]; then
+              echo "$DEPLOY_DB_CHECK_FAIL: unavailable" >&2; exit 8
+            fi
+            echo "ok"; exit 0
+          fi ;;
       esac
       exit 0 ;;
     *" ps "*|*" ps")
@@ -177,6 +266,10 @@ if [ "$1" = "compose" ]; then
       exit 0 ;;
     *" up "*)
       echo "up $ALL" >> "$LOG"
+      if [ -f "$DEPLOY_ROOT/state/deployment.json" ]; then
+        /usr/bin/python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("started_services", "absent")))' \
+          "$DEPLOY_ROOT/state/deployment.json" >> "$DEPLOY_ROOT/up-states.log"
+      fi
       : > "$DEPLOY_ROOT/.project-started"
       if [ -f "$DEPLOY_ROOT/control/maintenance" ]; then echo 'up-marker present' >> "$LOG"; else echo 'up-marker absent' >> "$LOG"; fi
       if [ -n "$DEPLOY_UNHEALTHY_NEW_RELEASE" ] && [[ "$ALL" == *"--force-recreate"* ]]; then
@@ -198,7 +291,19 @@ if [ "$1" = "compose" ]; then
           echo "${value##*:}" > "$DEPLOY_ROOT/.live-$app"
         fi
       done
-      [[ " $ALL " != *" neo4j "* ]] || : > "$DEPLOY_ROOT/.live-neo4j"
+      # 基础服务被 up 之后容器存在了（此前可能被 DEPLOY_ABSENT_SERVICE 标成缺失）
+      for app in postgres neo4j milvus attu; do
+        [[ " $ALL " != *" $app "* ]] || : > "$DEPLOY_ROOT/.live-$app"
+      done
+      # DEPLOY_DB_STARTUP=milvus=20,neo4j=8：数据库这次重建到 healthy 所用的模拟秒数，加到模拟时钟上
+      startup_list=",$DEPLOY_DB_STARTUP,"
+      for app in postgres milvus neo4j; do
+        [[ " $ALL " == *" $app "* && "$startup_list" == *",$app="* ]] || continue
+        [ -n "${DEPLOY_CLOCK_FILE:-}" ] || continue
+        startup="${startup_list#*,$app=}"; startup="${startup%%,*}"; startup="${startup%.*}"
+        echo $(( $(cat "$DEPLOY_CLOCK_FILE" 2>/dev/null || echo 0) + startup )) > "$DEPLOY_CLOCK_FILE"
+      done
+      [ "$DEPLOY_ATTU_EMPTY_AFTER_UP" != 1 ] || : > "$DEPLOY_ROOT/.attu-emptied"
       exit 0 ;;
   esac
 fi
@@ -211,7 +316,26 @@ exit 1
 """
 
 SLEEP_STUB = """#!/usr/bin/env bash
+# 立即返回，只记下时长：脚本用 sleep 等实测秒数，也用它等保留进程里的旧 readiness 结果过期。
+# 设了 DEPLOY_CLOCK_FILE 时，把这些秒数加到模拟时钟上（配合 date 替身）。
+echo "sleep $*" >> "$DEPLOY_LOG"
+if [ -n "${DEPLOY_CLOCK_FILE:-}" ]; then
+  offset=$(cat "$DEPLOY_CLOCK_FILE" 2>/dev/null || echo 0)
+  for seconds in "$@"; do offset=$((offset + ${seconds%.*})); done
+  echo "$offset" > "$DEPLOY_CLOCK_FILE"
+fi
 exit 0
+"""
+
+DATE_STUB = r"""#!/usr/bin/env bash
+# 模拟时钟：DEPLOY_CLOCK_FILE 存在时，按“固定起点 1796200000 + 文件里的偏移秒数”报时，偏移由 sleep 替身和
+# 数据库启动耗时推进（与 DOCKER_STUB 里 readiness 缓存用的是同一个起点）；不看真实时间，结果可以逐秒复现。
+# 没有这个文件时就是真实的 date。
+[ -n "${DEPLOY_CLOCK_FILE:-}" ] && [ -e "$DEPLOY_CLOCK_FILE" ] || exec /usr/bin/date "$@"
+now=$(( 1796200000 + $(cat "$DEPLOY_CLOCK_FILE" 2>/dev/null || echo 0) ))
+format="+%a %b %e %H:%M:%S %Z %Y"
+while [ $# -gt 0 ]; do case "$1" in +*) format="$1" ;; esac; shift; done
+TZ=UTC /usr/bin/date -d "@$now" "$format"
 """
 
 PYTHON_STUB = r"""#!/usr/bin/env bash
@@ -228,6 +352,13 @@ case "$*" in
     fi
     exit 0
     ;;
+  *" load --snapshot "*)
+    # DEPLOY_FAIL_LOAD_OF=<release_id> 加 DEPLOY_FAIL_LOAD_AT=<第几次>：让对该快照的第 N 次加载失败，其余照常
+    if [ -n "${DEPLOY_FAIL_LOAD_OF:-}" ] && [[ " $* " == *" load --snapshot $DEPLOY_ROOT/releases/$DEPLOY_FAIL_LOAD_OF --env-file "* ]]; then
+      echo $(( $(cat "$DEPLOY_ROOT/.load-count" 2>/dev/null || echo 0) + 1 )) > "$DEPLOY_ROOT/.load-count"
+      [ "$(cat "$DEPLOY_ROOT/.load-count")" != "${DEPLOY_FAIL_LOAD_AT:-1}" ] || exit 1
+    fi
+    exec /usr/bin/python3 "$@" ;;
   *) if [ "$DEPLOY_TEST_INTERRUPT" = register-fail ] && [ "${7-}" = "set:R1" ]; then exit 1; fi
      exec /usr/bin/python3 "$@" ;;
 esac
@@ -277,8 +408,20 @@ for line in text.splitlines():
         services[service].append(line)
     else:
         body.append(line)
-        rendered_top[top] = digest(body)
-rendered = {"name": "stub", "services": {name: digest(lines) for name, lines in services.items()}}
+        rendered_top[top] = ({"neo4j-plugins": {"external": True, "name": "insightweave-local_neo4j-plugins"}}
+                             if top == "volumes" else digest(body))
+def service_render(name, lines):
+    data = digest(lines)
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("stop_grace_period:"):
+            data["stop_grace_period"] = stripped.split(":", 1)[1].strip()
+    if name == "neo4j":
+        data["volumes"] = [{"type": "volume", "source": "neo4j-plugins", "target": "/plugins"}]
+    return data
+rendered = {"name": "stub", "services": {name: service_render(name, lines) for name, lines in services.items()}}
+for service in rendered["services"].values():
+    service["x-logging"] = rendered_top.get("x-logging")
 rendered.update(rendered_top)
 print(json.dumps(rendered))
 '''
@@ -339,6 +482,7 @@ class Env:
             ("docker", DOCKER_STUB),
             ("curl", CURL_STUB),
             ("sleep", SLEEP_STUB),
+            ("date", DATE_STUB),  # 默认就是真实的 date；设了 DEPLOY_CLOCK_FILE 才按模拟时钟报时
             ("python3", PYTHON_STUB),
             ("mv", MV_STUB),
             ("install", INSTALL_STUB),
@@ -528,7 +672,7 @@ def backend_ups(env) -> list[tuple[str, str]]:
     return [
         envfiles_of(line)
         for line in env.envfiles()
-        if "up -d --no-deps --force-recreate metaweave nl2sql" in line
+        if "up -d --no-deps --no-build --pull never --force-recreate metaweave nl2sql" in line
     ]
 
 
@@ -656,11 +800,11 @@ class TestRelease:
         calls = env.calls()
         # §7.4 成功边界顺序：enter（排空）→ up 后端 → maintenance 冒烟 → leave → public 冒烟
         i_enter = calls.index("exec -T metaweave sh -eu -c")
-        i_up = calls.index("up -d --no-deps --force-recreate metaweave nl2sql")
+        i_up = calls.index("up -d --no-deps --no-build --pull never --force-recreate metaweave nl2sql")
         assert i_enter < i_up
         assert "maintenance" in calls and "public" in calls
         assert calls.index(
-            "up -d --no-deps --force-recreate metaweave nl2sql"
+            "up -d --no-deps --no-build --pull never --force-recreate metaweave nl2sql"
         ) < calls.index("--mode maintenance")
         assert (
             calls.index("--mode maintenance") < calls.rindex("leave")
@@ -674,7 +818,7 @@ class TestRelease:
         assert r.returncode != 0
         state = env.state()
         assert state["current"] == "R0" and state["phase"] == "ready"
-        assert "已回退" in (r.stderr + r.stdout) or "回退" in state.get(
+        assert "已恢复" in (r.stderr + r.stdout) or "恢复" in state.get(
             "last_operation", ""
         )
 
@@ -687,7 +831,7 @@ class TestDrain:
         assert r.returncode != 0
         assert "排空超时" in r.stderr
         calls = env.calls()
-        assert "up -d --no-deps --force-recreate metaweave nl2sql" not in calls
+        assert "up -d --no-deps --no-build --pull never --force-recreate metaweave nl2sql" not in calls
         assert "leave" in calls  # 已 leave 退出维护
 
 
@@ -1022,7 +1166,11 @@ class TestSameVersionRecovery:
         assert env.state()["current"] == "R0" and env.state()["previous"] == "P"
         assert (env.root / ".live-nl2sql").read_text().strip() == "R0"
         calls = env.calls()
-        assert "up -d --no-deps --force-recreate metaweave nl2sql" in calls
+        if fault in ("image", "stopped", "absent"):
+            assert "up -d --no-deps --no-build --pull never --force-recreate nl2sql" in calls
+            assert "up -d --no-deps --no-build --pull never --force-recreate metaweave nl2sql" not in calls
+        else:
+            assert "up -d --no-deps --no-build --pull never --force-recreate metaweave nl2sql" in calls
         assert calls.index("/_deploy/enter") < calls.index("up -d")
         assert calls.index("--mode maintenance") < calls.rindex("--mode public")
         assert (
@@ -1321,7 +1469,7 @@ class TestFinalReviewRegressions:
         )
         assert result.returncode == 0, result.stderr
         ups = [line for line in env.calls().splitlines() if line.startswith("up ")]
-        assert [line.split("up -d --no-deps --force-recreate ", 1)[1] for line in ups] == [
+        assert [line.split("up -d --no-deps --no-build --pull never --force-recreate ", 1)[1] for line in ups] == [
             "metaweave nl2sql",
             "frontend",
         ]
@@ -1684,7 +1832,7 @@ class TestAppConfigRelease:
         recreate = next(
             i
             for i, line in enumerate(lines)
-            if "up -d --no-deps --force-recreate metaweave nl2sql" in line
+            if "up -d --no-deps --no-build --pull never --force-recreate metaweave nl2sql" in line
         )
         enters = [(i, line) for i, line in enumerate(lines) if "_deploy/enter" in line]
         assert [line.split("exec -T ", 1)[1].split(" ", 1)[0] for _, line in enters] == list(
@@ -2086,9 +2234,9 @@ class TestAppConfigRollback:
 
 
 def ups(env) -> list[str]:
-    """按发生顺序列出每次应用替换（up --force-recreate）的服务集合。"""
+    """按发生顺序列出每次替换（up --force-recreate）的服务集合。"""
     return [
-        line.split("up -d --no-deps --force-recreate ", 1)[1]
+        line.split("up -d --no-deps --no-build --pull never --force-recreate ", 1)[1]
         for line in env.calls().splitlines()
         if line.startswith("up ") and "--force-recreate" in line
     ]
@@ -2138,6 +2286,18 @@ class TestDoc17Replacement:
         reuse = {app: "R0" for app in APPS if app not in build}
         env.write_candidate(build=build, reuse=reuse)
         return env.run("release", "R1", extra={**self.FRONTEND_R0, **extra})
+
+    @staticmethod
+    def _reuse_all(env):
+        env.write_candidate(build=(), reuse={app: "R0" for app in APPS})
+
+    @staticmethod
+    def _use_measured_nl2sql(env):
+        image_id = "sha256:2796cffcfb93644be9fe2ff62d93c9247b37db7eb8eaaab5e25d72b69583fa6e"
+        for path in (env.root / "releases/R0/manifest.json", env.candidate):
+            data = json.loads(path.read_text())
+            data["applications"]["nl2sql"]["image_id"] = image_id
+            path.write_text(json.dumps(data))
 
     def test_image_change_replaces_only_that_backend_and_keeps_the_frontend(self, tmp_path):
         env = Env(tmp_path)
@@ -2206,6 +2366,115 @@ class TestDoc17Replacement:
         assert ups(env) == ["metaweave nl2sql"]
         assert live_tags(env) == {"metaweave": "R1", "nl2sql": "R1", "frontend": "R0"}
         assert "nginx -s reload" in env.calls()
+
+    def test_neo4j_change_uses_timeout_and_recreates_unverified_consumers(self, tmp_path):
+        env = Env(tmp_path)
+        self._site(env)
+        self._reuse_all(env)
+        target = deploy_copy_changed(
+            tmp_path, 'NEO4J_dbms_usage__report_enabled: "false"',
+            'NEO4J_dbms_usage__report_enabled: "true"',
+        )
+        result = env.run(
+            "release", "R1", extra={"COMPOSE_FILE": str(target / "compose.yaml"), **self.FRONTEND_R0}
+        )
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == ["--timeout 60 neo4j", "metaweave nl2sql"]
+        assert "started_services" not in env.state()
+        assert "没有 neo4j / metaweave 的适用首读实测" in result.stdout
+        assert "保留规则的镜像 ID 不匹配" in result.stdout
+
+    def test_neo4j_retains_the_measured_nl2sql_image(self, tmp_path):
+        env = Env(tmp_path)
+        self._site(env)
+        self._reuse_all(env)
+        self._use_measured_nl2sql(env)
+        target = deploy_copy_changed(
+            tmp_path, 'NEO4J_dbms_usage__report_enabled: "false"',
+            'NEO4J_dbms_usage__report_enabled: "true"',
+        )
+        result = env.run(
+            "release", "R1",
+            extra={
+                "COMPOSE_FILE": str(target / "compose.yaml"), **self.FRONTEND_R0,
+                "DEPLOY_IMAGE_ID_NL2SQL": "sha256:2796cffcfb93644be9fe2ff62d93c9247b37db7eb8eaaab5e25d72b69583fa6e",
+            },
+        )
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == ["--timeout 60 neo4j", "metaweave"]
+        assert "nl2sql：在 neo4j 重建后保留" in result.stdout
+        assert "/readiness" in env.calls()
+
+    def test_milvus_retains_measured_nl2sql_and_attu(self, tmp_path):
+        env = Env(tmp_path)
+        self._site(env)
+        self._reuse_all(env)
+        self._use_measured_nl2sql(env)
+        target = deploy_copy_changed(tmp_path, "stop_grace_period: 30s", "stop_grace_period: 45s")
+        result = env.run(
+            "release", "R1",
+            extra={
+                "COMPOSE_FILE": str(target / "compose.yaml"), **self.FRONTEND_R0,
+                "DEPLOY_IMAGE_ID_NL2SQL": "sha256:2796cffcfb93644be9fe2ff62d93c9247b37db7eb8eaaab5e25d72b69583fa6e",
+                "DEPLOY_IMAGE_ID_ATTU": "sha256:709bb38bf5cb5a5be0dbb372c7ad9792bebd6251ff957c31ac7b5d25ce76c5b4",
+            },
+        )
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == ["--timeout 45 milvus", "metaweave"]
+        assert "nl2sql：在 milvus 重建后保留" in result.stdout
+        assert "attu：在 milvus 重建后保留" in result.stdout
+        assert "/collections/names" in env.calls()
+        # 保留的 Attu 在 Milvus 重建之前建立连接基线；发布成功后临时基线已清理
+        calls = env.calls()
+        assert calls.index("/milvus/connect") < calls.index("up -d --no-deps")
+        assert not (env.root / "state/.attu-milvus-baseline.json").exists()
+
+    def test_single_application_compose_change_replaces_only_that_application(self, tmp_path):
+        env = Env(tmp_path)
+        self._site(env)
+        self._reuse_all(env)
+        target = deploy_copy_changed(tmp_path, "    stop_grace_period: 150s\n", "    stop_grace_period: 160s\n")
+        result = env.run(
+            "release", "R1", extra={"COMPOSE_FILE": str(target / "compose.yaml"), **self.FRONTEND_R0}
+        )
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == ["metaweave"]
+        assert "metaweave：Compose 或挂载文件变化" in result.stdout
+
+    def test_shared_logging_change_replaces_all_services_in_dependency_order(self, tmp_path):
+        env = Env(tmp_path)
+        self._site(env)
+        self._reuse_all(env)
+        target = deploy_copy_changed(tmp_path, "max-size: 10m", "max-size: 20m")
+        result = env.run(
+            "release", "R1", extra={"COMPOSE_FILE": str(target / "compose.yaml"), **self.FRONTEND_R0}
+        )
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == [
+            "--timeout 60 postgres", "--timeout 30 milvus", "--timeout 60 neo4j",
+            "metaweave nl2sql attu", "frontend",
+        ]
+
+    def test_every_recreate_batch_is_registered_before_compose_up(self, tmp_path):
+        env = Env(tmp_path)
+        self._site(env)
+        self._reuse_all(env)
+        target = deploy_copy_changed(tmp_path, "max-size: 10m", "max-size: 20m")
+        result = env.run(
+            "release", "R1", extra={"COMPOSE_FILE": str(target / "compose.yaml"), **self.FRONTEND_R0}
+        )
+        assert result.returncode == 0, result.stderr
+        states = [json.loads(line) for line in (env.root / "up-states.log").read_text().splitlines()]
+        expected = [
+            {"postgres"},
+            {"postgres", "milvus"},
+            {"postgres", "milvus", "neo4j"},
+            {"postgres", "milvus", "neo4j", "metaweave", "nl2sql", "attu"},
+            {"postgres", "milvus", "neo4j", "metaweave", "nl2sql", "attu", "frontend"},
+        ]
+        assert len(states) == len(expected)
+        for actual, required in zip(states, expected):
+            assert set(actual) == required
 
     def test_release_without_any_change_replaces_nothing_and_keeps_previous(self, tmp_path):
         """只改文档之类与构建、运行无关的内容：零现场变更，登记新的 current，previous 保持。"""
@@ -2330,60 +2599,47 @@ class TestDoc17Replacement:
             ("    mem_limit: 2g\n", "    mem_limit: 4g\n", "postgres"),
         ],
     )
-    def test_infrastructure_compose_change_is_rejected_before_the_site_changes(
+    def test_infrastructure_compose_change_selects_the_affected_services(
         self, tmp_path, old, new, named
     ):
         env = Env(tmp_path)
         self._site(env)
+        self._reuse_all(env)
         target = deploy_copy_changed(tmp_path, old, new)
-        before = env.state()
         result = env.run(
             "release", "R1", extra={"COMPOSE_FILE": str(target / "compose.yaml"), **self.FRONTEND_R0}
         )
-        assert result.returncode != 0
-        assert named in result.stderr and "退出普通应用发布" in result.stderr
-        assert not (env.root / "releases/R1").exists()
-        assert "/_deploy/enter" not in env.calls() and ups(env) == []
-        assert env.state() == before and not (env.root / "control/maintenance").exists()
-        assert live_tags(env) == {app: "R0" for app in APPS}
+        assert result.returncode == 0, result.stderr
+        assert named in result.stdout and env.state()["current"] == "R1"
+        if named == "x-logging":
+            assert ups(env) == [
+                "--timeout 60 postgres", "--timeout 30 milvus", "--timeout 60 neo4j",
+                "metaweave nl2sql attu", "frontend",
+            ]
+        else:
+            assert ups(env) == ["--timeout 60 postgres", "metaweave nl2sql"]
 
     @pytest.mark.parametrize(
         "asset", ["postgres/01-create-databases.sh", "milvus/embedEtcd.yaml", "milvus/user.yaml"]
     )
-    def test_infrastructure_mount_asset_change_is_rejected_before_the_site_changes(
+    def test_infrastructure_mount_asset_change_selects_its_owner_and_consumers(
         self, tmp_path, asset
     ):
         env = Env(tmp_path)
         self._site(env)
+        self._reuse_all(env)
         target = deploy_copy_changed(tmp_path)
         changed = target / asset
         changed.write_text(changed.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8")
-        before = env.state()
         result = env.run(
             "release", "R1", extra={"COMPOSE_FILE": str(target / "compose.yaml"), **self.FRONTEND_R0}
-        )
-        assert result.returncode != 0
-        assert asset in result.stderr and "退出普通应用发布" in result.stderr
-        assert not (env.root / "releases/R1").exists()
-        assert "/_deploy/enter" not in env.calls() and ups(env) == [] and env.state() == before
-
-    def test_restoring_infrastructure_inputs_lets_the_release_continue(self, tmp_path):
-        """纠正 PR 把基础服务输入恢复成 current 的内容，并保留可独立发布的应用改动：发布可以继续。"""
-        env = Env(tmp_path)
-        self._site(env)
-        target = deploy_copy_changed(tmp_path, "max-size: 10m", "max-size: 20m")
-        rejected = env.run(
-            "release", "R1", extra={"COMPOSE_FILE": str(target / "compose.yaml"), **self.FRONTEND_R0}
-        )
-        assert rejected.returncode != 0
-        fixed = deploy_copy_changed(tmp_path, "    stop_grace_period: 150s\n", "    stop_grace_period: 160s\n")
-        env.write_candidate(build=(), reuse={app: "R0" for app in APPS})
-        result = env.run(
-            "release", "R1", extra={"COMPOSE_FILE": str(fixed / "compose.yaml"), **self.FRONTEND_R0}
         )
         assert result.returncode == 0, result.stderr
-        assert ups(env) == ["metaweave nl2sql", "frontend"]  # 只有应用定义变化：保守地重建三个应用
-        assert env.state()["current"] == "R1"
+        assert asset in result.stdout and env.state()["current"] == "R1"
+        if asset.startswith("postgres/"):
+            assert ups(env) == ["--timeout 60 postgres", "metaweave nl2sql"]
+        else:
+            assert ups(env) == ["--timeout 30 milvus", "metaweave nl2sql attu"]
 
     @pytest.mark.parametrize(
         ("old", "new", "named"),
@@ -2398,19 +2654,21 @@ class TestDoc17Replacement:
         """COMPOSE_FILE 可以指向别的文件名：比较必须用它本身，不能退回同目录的 compose.yaml。"""
         env = Env(tmp_path)
         self._site(env)
+        self._reuse_all(env)
         target = deploy_copy_changed(tmp_path, old, new)
         named_file = target / "compose.other.yaml"
         (target / "compose.yaml").rename(named_file)  # 被改动的文件换一个名字
         shutil.copy2(REPO_ROOT / "deploy/compose.yaml", target / "compose.yaml")  # 同目录留一份没改的
-        before = env.state()
         result = env.run(
             "release", "R1", extra={"COMPOSE_FILE": str(named_file), **self.FRONTEND_R0}
         )
-        assert result.returncode != 0
-        assert named in result.stderr and "退出普通应用发布" in result.stderr
-        assert not (env.root / "releases/R1").exists()  # 创建快照之前拒绝
-        assert "/_deploy/enter" not in env.calls() and ups(env) == []  # 排空之前拒绝
-        assert env.state() == before and live_tags(env) == {app: "R0" for app in APPS}
+        assert result.returncode == 0, result.stderr
+        assert named in result.stdout and env.state()["current"] == "R1"
+        assert (env.root / "releases/R1/manifest.json").is_file()
+        if named == "x-logging":
+            assert len(ups(env)) == 5
+        else:
+            assert ups(env) == ["--timeout 60 postgres", "metaweave nl2sql"]
 
     def test_named_candidate_file_is_also_what_gets_registered_and_checked_for_app_changes(
         self, tmp_path
@@ -2426,8 +2684,8 @@ class TestDoc17Replacement:
             "release", "R1", extra={"COMPOSE_FILE": str(named_file), **self.FRONTEND_R0}
         )
         assert result.returncode == 0, result.stderr
-        assert "应用的 Compose 定义变化（metaweave）" in result.stdout  # 改动在指定的文件里
-        assert ups(env) == ["metaweave nl2sql", "frontend"]
+        assert "metaweave：Compose 或挂载文件变化" in result.stdout  # 改动在指定的文件里
+        assert ups(env) == ["metaweave"]
         registered = (env.root / "releases/R1/compose.yaml").read_text(encoding="utf-8")
         assert "stop_grace_period: 160s" in registered  # 快照登记的也是这个文件
 
@@ -2454,15 +2712,13 @@ class TestDoc17Replacement:
         别名目录里没改的副本不能让基础服务挂载文件的变化绕过去。"""
         env = Env(tmp_path)
         self._site(env)
+        self._reuse_all(env)
         alias, _ = self._symlinked_candidate(tmp_path, change_real_asset=True)
-        before = env.state()
         result = env.run("release", "R1", extra={"COMPOSE_FILE": str(alias), **self.FRONTEND_R0})
-        assert result.returncode != 0
-        assert "postgres/01-create-databases.sh" in result.stderr
-        assert "退出普通应用发布" in result.stderr
-        assert not (env.root / "releases/R1").exists()  # 创建快照之前拒绝，改动过的脚本没有进快照
-        assert "/_deploy/enter" not in env.calls() and ups(env) == []  # 没有排空，没有切换容器
-        assert env.state() == before and live_tags(env) == {app: "R0" for app in APPS}
+        assert result.returncode == 0, result.stderr
+        assert "postgres/01-create-databases.sh" in result.stdout
+        assert ups(env) == ["--timeout 60 postgres", "metaweave nl2sql"]
+        assert env.state()["current"] == "R1"
 
     def test_symlinked_candidate_compose_with_unchanged_assets_registers_the_real_files(self, tmp_path):
         env = Env(tmp_path)
@@ -2541,30 +2797,30 @@ class TestDoc17Replacement:
         assert live_tags(env) == {app: "R0" for app in APPS}
 
     def test_failed_release_restores_the_original_images_and_the_formal_config(self, tmp_path):
-        """切换后冒烟失败：恢复原镜像组合和原正式配置，三个应用全部按 current 重建并使用正式 env。"""
+        """切换后冒烟失败：恢复原镜像组合和原正式配置，仅重建已开始切换的应用。"""
         env = Env(tmp_path)
         self._site(env)
         result = self._keep(env, "metaweave", FAIL_SMOKE_MODE="--mode public")
         assert result.returncode != 0
-        assert ups(env) == ["metaweave", "metaweave nl2sql", "frontend"]  # 发布只替换 metaweave；恢复重建三个
+        assert ups(env) == ["metaweave", "metaweave"]  # 发布和恢复都只重建已开始切换的 MetaWeave
         assert live_tags(env) == {app: "R0" for app in APPS}
         state = env.state()
         assert (state["current"], state["previous"], state["phase"]) == ("R0", "P", "ready")
         assert all(path.read_text(encoding="utf-8") == FORMAL_ENV for path in env.formal.values())
         assert "pending_config_release_id" not in state and not (env.pending / "R1").exists()
-        recovery = [line for line in env.envfiles() if "force-recreate frontend" in line]
+        recovery = [line for line in env.envfiles() if "nginx -s reload" in line]
         assert envfiles_of(recovery[-1]) == formal_binding(env)
         assert compose_file_of(recovery[-1]) == str(env.root / "releases" / "R0" / "compose.yaml")
 
     def test_failed_env_only_release_restores_the_formal_config_with_the_same_images(self, tmp_path):
-        """同镜像只改 env：新容器读取候选配置后验收失败，恢复时仍用原镜像重建三个应用，
+        """同镜像只改 env：新容器读取候选配置后验收失败，恢复时仍用原镜像重建该后端，
         并从登记的备份恢复原正式配置。"""
         env = Env(tmp_path)
         self._site(env)
         (env.pending / "R1" / "nl2sql.env").write_text(CANDIDATE_ENV, encoding="utf-8")
         result = self._keep(env, FAIL_SMOKE_MODE="--mode public")
         assert result.returncode != 0
-        assert ups(env) == ["nl2sql", "metaweave nl2sql", "frontend"]
+        assert ups(env) == ["nl2sql", "nl2sql"]
         assert live_tags(env) == {app: "R0" for app in APPS}
         state = env.state()
         assert (state["current"], state["previous"], state["phase"]) == ("R0", "P", "ready")
@@ -2572,7 +2828,7 @@ class TestDoc17Replacement:
         assert "pending_config_release_id" not in state and not (env.pending / "R1").exists()
         lines = env.envfiles()
         release_up = next(line for line in lines if "force-recreate nl2sql" in line)
-        recovery_up = next(line for line in lines if "force-recreate metaweave nl2sql" in line)
+        recovery_up = [line for line in lines if "force-recreate nl2sql" in line][-1]
         assert envfiles_of(release_up) == candidate_binding(env)  # 新容器读取候选配置
         assert envfiles_of(recovery_up) == formal_binding(env)  # 恢复使用原正式配置
 
@@ -2582,6 +2838,9 @@ class TestDoc17Replacement:
         env = Env(tmp_path)
         env.set_state("deploying", current="M", previous="Z")
         env.snapshot("M", tags={"nl2sql": "Z", "frontend": "Z"})  # M 只重新构建了 metaweave
+        (env.root / ".live-metaweave").write_text("M")
+        (env.root / ".live-nl2sql").write_text("Z")
+        (env.root / ".live-frontend").write_text("Z")
         result = env.run("rollback", "Z")
         assert result.returncode == 0, result.stderr
         assert live_tags(env) == {app: "Z" for app in APPS}
@@ -2590,4 +2849,655 @@ class TestDoc17Replacement:
         assert result.returncode == 0, result.stderr
         assert live_tags(env) == {"metaweave": "M", "nl2sql": "Z", "frontend": "Z"}
         assert (env.state()["current"], env.state()["previous"]) == ("M", "Z")
-        assert ups(env) == ["metaweave nl2sql", "frontend"] * 2
+        assert ups(env) == ["metaweave", "frontend"] * 2
+
+
+class TestDoc171Recovery:
+    def test_failed_app_release_recovers_only_the_started_app(self, tmp_path):
+        env = Env(tmp_path)
+        TestDoc17Replacement()._site(env)
+        result = TestDoc17Replacement()._keep(env, "nl2sql", FAIL_SMOKE_MODE="--mode public")
+        assert result.returncode != 0
+        assert ups(env) == ["nl2sql", "nl2sql"]
+        assert env.state()["phase"] == "ready" and env.state()["current"] == "R0"
+        assert "started_services" not in env.state()
+
+    def test_failed_neo4j_release_recovers_all_direct_consumers(self, tmp_path):
+        env = Env(tmp_path)
+        TestDoc17Replacement()._site(env)
+        TestDoc17Replacement()._reuse_all(env)
+        target = deploy_copy_changed(
+            tmp_path, 'NEO4J_dbms_usage__report_enabled: "false"',
+            'NEO4J_dbms_usage__report_enabled: "true"',
+        )
+        result = env.run(
+            "release", "R1",
+            extra={"COMPOSE_FILE": str(target / "compose.yaml"), "DEPLOY_FRONTEND_IMAGE": "insightweave/frontend:R0", "FAIL_SMOKE_MODE": "--mode public"},
+        )
+        assert result.returncode != 0
+        assert ups(env) == [
+            "--timeout 60 neo4j", "metaweave nl2sql",
+            "--timeout 60 neo4j", "metaweave nl2sql",
+        ]
+        assert env.state()["phase"] == "ready" and env.state()["current"] == "R0"
+        assert "started_services" not in env.state()
+
+    def test_rollback_previous_rejects_even_an_empty_switch_record(self, tmp_path):
+        env = Env(tmp_path)
+        env.set_state("recovery_required", current="R0", previous="P")
+        path = env.root / "state/deployment.json"
+        data = json.loads(path.read_text())
+        data["started_services"] = []
+        path.write_text(json.dumps(data))
+        before = env.state()
+        result = env.run("rollback", "P")
+        assert result.returncode != 0 and "rollback R0" in result.stderr
+        assert env.state() == before and ups(env) == []
+
+    def test_rollback_current_empty_record_verifies_and_clears_it(self, tmp_path):
+        env = Env(tmp_path)
+        env.set_state("recovery_required", current="R0", previous="P")
+        path = env.root / "state/deployment.json"
+        data = json.loads(path.read_text())
+        data["started_services"] = []
+        path.write_text(json.dumps(data))
+        result = env.run("rollback", "R0")
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == [] and env.state()["phase"] == "ready"
+        assert "started_services" not in env.state()
+
+    def test_rollback_current_nonempty_record_recovers_database_consumers(self, tmp_path):
+        env = Env(tmp_path)
+        env.set_state("recovery_required", current="R0", previous="P")
+        path = env.root / "state/deployment.json"
+        data = json.loads(path.read_text())
+        data["started_services"] = ["neo4j"]
+        path.write_text(json.dumps(data))
+        result = env.run("rollback", "R0")
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == ["--timeout 60 neo4j", "metaweave nl2sql"]
+        assert env.state()["phase"] == "ready" and "started_services" not in env.state()
+
+
+class TestDoc171ReviewRound1:
+    MEASURED_ATTU = "sha256:709bb38bf5cb5a5be0dbb372c7ad9792bebd6251ff957c31ac7b5d25ce76c5b4"
+    MEASURED_NL2SQL = "sha256:2796cffcfb93644be9fe2ff62d93c9247b37db7eb8eaaab5e25d72b69583fa6e"
+    # Milvus 的停止宽限（进入替换集合，Attu 按实测规则保留）和 Neo4j 的遥测参数（触发只读 APOC 核验）
+    PLAN_CHANGES = (
+        ("stop_grace_period: 30s", "stop_grace_period: 45s"),
+        ('NEO4J_dbms_usage__report_enabled: "false"', 'NEO4J_dbms_usage__report_enabled: "true"'),
+    )
+
+    def test_recovery_skips_every_selected_missing_upstream(self, tmp_path):
+        """第 1 项：恢复预检先算出完整恢复集合（Milvus 及其全部直接消费者），其中待恢复的上游当前缺失
+        也不阻塞；只重建 Milvus 及其直接消费者，切换后的完整验收照常执行。"""
+        env = Env(tmp_path)
+        env.set_state("recovery_required", current="R0", previous="P")
+        path = env.root / "state/deployment.json"
+        data = json.loads(path.read_text())
+        data["started_services"] = ["milvus"]
+        path.write_text(json.dumps(data))
+        result = env.run("rollback", "R0", extra={"DEPLOY_ABSENT_SERVICE": "attu"})
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == ["--timeout 30 milvus", "metaweave nl2sql attu"]
+        calls = env.calls()
+        assert calls.index("up -d --no-deps") < calls.index("--scope infra")  # 数据库侧检查在重建之后
+        assert calls.index("--mode maintenance") < calls.rindex("--mode public")
+        state = env.state()
+        assert (state["phase"], state["current"], state["previous"]) == ("ready", "R0", "P")
+        assert "started_services" not in state
+
+    @pytest.mark.parametrize("outside", ["postgres", "neo4j"])
+    def test_recovery_still_verifies_upstreams_outside_the_recovery_set(self, tmp_path, outside):
+        """恢复集合之外的服务照常核验：PostgreSQL 或 Neo4j 运行的镜像不对时，恢复在替换任何容器之前停止，
+        保持维护状态、版本引用和服务列表。"""
+        env = Env(tmp_path)
+        env.set_state("recovery_required", current="R0", previous="P")
+        path = env.root / "state/deployment.json"
+        data = json.loads(path.read_text())
+        data["started_services"] = ["milvus"]
+        path.write_text(json.dumps(data))
+        result = env.run("rollback", "R0", extra={"DEPLOY_WRONG_UPSTREAM": outside})
+        assert result.returncode != 0
+        assert f"镜像 ID 不匹配：{outside}" in result.stderr
+        assert ups(env) == []
+        state = env.state()
+        assert (state["phase"], state["current"], state["previous"]) == ("recovery_required", "R0", "P")
+        assert state["started_services"] == ["milvus"]
+        assert (env.root / "control/maintenance").exists()
+
+    def _plan_retaining_attu(self, tmp_path, env, entry, apoc=True):
+        """准备一次重建 Milvus、按实测规则保留 Attu 的操作（apoc=True 时同时重建 Neo4j，会经过只读 APOC 核验）。
+        返回 ((命令, 目标版本), 附加环境)。"""
+        milvus_change, neo4j_change = self.PLAN_CHANGES
+        if entry == "release":
+            TestDoc17Replacement()._site(env)
+            TestDoc17Replacement()._reuse_all(env)
+            TestDoc17Replacement()._use_measured_nl2sql(env)
+            compose = deploy_copy_changed(tmp_path, *milvus_change) / "compose.yaml"
+            if apoc:
+                compose.write_text(compose.read_text(encoding="utf-8").replace(*neo4j_change), encoding="utf-8")
+            return ("release", "R1"), {
+                "COMPOSE_FILE": str(compose), "DEPLOY_FRONTEND_IMAGE": "insightweave/frontend:R0",
+                "DEPLOY_IMAGE_ID_NL2SQL": self.MEASURED_NL2SQL,
+            }
+        env.set_state("ready", current="R0", previous="P")
+        compose = env.root / "releases/P/compose.yaml"
+        text = compose.read_text(encoding="utf-8")
+        for old, new in self.PLAN_CHANGES[: 2 if apoc else 1]:
+            assert text.count(old) == 1, old
+            text = text.replace(old, new)
+        compose.write_text(text, encoding="utf-8")
+        manifest_path = env.root / "releases/P/manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["config_hashes"]["compose.yaml"] = hashlib.sha256(compose.read_bytes()).hexdigest()
+        manifest_path.write_text(json.dumps(manifest))
+        return ("rollback", "P"), {"DEPLOY_FRONTEND_IMAGE": "insightweave/frontend:P"}
+
+    @staticmethod
+    def _current_snapshot_loads(env, rid="R0"):
+        """调用日志里对某个快照执行加载核验的位置（python 替身记录每一行 python 调用）。"""
+        needle = f"load --snapshot {env.root}/releases/{rid} --env-file"
+        return [
+            index for index, line in enumerate(env.calls().splitlines())
+            if line.startswith("python ") and needle in line
+        ]
+
+    @pytest.mark.parametrize("entry", ["release", "rollback-previous"])
+    def test_apoc_rejection_has_no_attu_connection_or_baseline_side_effect(self, tmp_path, entry):
+        """第 1 轮第 3 项：两个入口都先做完全部会拒绝计划的只读核验，再为保留的 Attu 采集基线。
+        APOC 拒绝时没有调用 Attu connect、没有基线文件，也没有进入维护或替换容器。"""
+        env = Env(tmp_path)
+        (command, rid), extra = self._plan_retaining_attu(tmp_path, env, entry)
+        before = env.state()
+        result = env.run(
+            command, rid,
+            extra={**extra, "DEPLOY_IMAGE_ID_ATTU": self.MEASURED_ATTU, "DEPLOY_VOLUME_MISSING": "1"},
+        )
+        assert result.returncode != 0
+        assert "attu：在 milvus 重建后保留" in result.stdout  # 计划已确定保留 Attu，随后停在只读 APOC 核验
+        assert env.calls().splitlines()[-1].endswith("volume inspect insightweave-local_neo4j-plugins")
+        assert ups(env) == [] and "/_deploy/enter" not in env.calls()
+        assert env.state() == before
+        assert "/milvus/connect" not in env.calls()
+        assert not (env.root / "state/.attu-milvus-baseline.json").exists()
+
+    @pytest.mark.parametrize("entry", ["release", "rollback-previous"])
+    def test_current_snapshot_load_failure_leaves_no_attu_side_effect(self, tmp_path, entry):
+        """第 2 轮第 2 项：切回 current 快照的加载核验是采集基线之前最后一道会拒绝的检查。
+        这次加载失败时没有调用 Attu connect、没有基线文件，也没有进入维护或替换容器。"""
+        env = Env(tmp_path)
+        (command, rid), extra = self._plan_retaining_attu(tmp_path, env, entry)
+        before = env.state()
+        result = env.run(
+            command, rid,
+            extra={
+                **extra, "DEPLOY_IMAGE_ID_ATTU": self.MEASURED_ATTU,
+                # 第 1 次是入口处的基线核验；第 2 次是计划确认后、采集基线前的那次
+                "DEPLOY_FAIL_LOAD_OF": "R0", "DEPLOY_FAIL_LOAD_AT": "2",
+            },
+        )
+        assert result.returncode != 0
+        assert "attu：在 milvus 重建后保留" in result.stdout
+        assert ups(env) == [] and "/_deploy/enter" not in env.calls()
+        assert env.state() == before and not (env.root / "control/maintenance").exists()
+        assert "/milvus/connect" not in env.calls()
+        assert not (env.root / "state/.attu-milvus-baseline.json").exists()
+        python_calls = [line for line in env.calls().splitlines() if line.startswith("python ")]
+        assert python_calls[-1].endswith(f"load --snapshot {env.root}/releases/R0 --env-file {env.env_file}")
+
+    @pytest.mark.parametrize("entry", ["release", "rollback-previous"])
+    def test_attu_baseline_is_captured_after_the_last_rejecting_load(self, tmp_path, entry):
+        """第 2 轮第 2 项：基线在最后一次拒绝性核验（切回 current 快照的加载）之后、Milvus 重建之前采集，
+        因此采自当时仍在运行的旧 Attu；零替换以外的成功路径照常完成。"""
+        env = Env(tmp_path)
+        (command, rid), extra = self._plan_retaining_attu(tmp_path, env, entry, apoc=False)
+        result = env.run(command, rid, extra={**extra, "DEPLOY_IMAGE_ID_ATTU": self.MEASURED_ATTU})
+        assert result.returncode == 0, result.stderr
+        calls = env.calls().splitlines()
+        current_loads = self._current_snapshot_loads(env)
+        connect = next(index for index, line in enumerate(calls) if "/milvus/connect" in line)
+        first_up = next(index for index, line in enumerate(calls) if line.startswith("up "))
+        assert len(current_loads) == 2
+        assert current_loads[-1] < connect < first_up
+
+    def test_controlled_failure_cleans_the_attu_baseline(self, tmp_path):
+        env = Env(tmp_path)
+        TestDoc17Replacement()._site(env)
+        TestDoc17Replacement()._reuse_all(env)
+        TestDoc17Replacement()._use_measured_nl2sql(env)
+        target = deploy_copy_changed(tmp_path, *self.PLAN_CHANGES[0])
+        result = env.run(
+            "release", "R1",
+            extra={
+                "COMPOSE_FILE": str(target / "compose.yaml"),
+                "DEPLOY_FRONTEND_IMAGE": "insightweave/frontend:R0",
+                "DEPLOY_IMAGE_ID_NL2SQL": self.MEASURED_NL2SQL,
+                "DEPLOY_IMAGE_ID_ATTU": self.MEASURED_ATTU,
+                "FAIL_SMOKE_MODE": "--mode public",
+            },
+        )
+        assert result.returncode != 0
+        assert "/milvus/connect" in env.calls()
+        assert not (env.root / "state/.attu-milvus-baseline.json").exists()
+        assert env.state()["phase"] == "ready" and "started_services" not in env.state()
+
+    @pytest.mark.parametrize("service", ["frontend", "nl2sql"])
+    def test_ready_rollback_current_recovers_only_the_drifted_application(self, tmp_path, service):
+        """第 4 项：ready 且没有切换记录时，rollback current 只重建运行身份与 current 不符的应用；
+        健康且匹配的应用保留，后端被重建时保留的前端按既有规则 reload。"""
+        env = Env(tmp_path)
+        env.set_state("ready", current="R0", previous="P")
+        (env.root / f".live-{service}").write_text("BAD")
+        result = env.run(
+            "rollback", "R0", extra={"DEPLOY_FRONTEND_IMAGE": "insightweave/frontend:R0"}
+        )
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == [service]
+        assert f"恢复范围：{service}" in result.stdout
+        assert ("nginx -s reload" in env.calls()) is (service == "nl2sql")
+        assert live_tags(env) == {app: "R0" for app in APPS}
+        state = env.state()
+        assert (state["phase"], state["current"], state["previous"]) == ("ready", "R0", "P")
+        assert "started_services" not in state
+
+    # 第 2 轮第 1 项：验收阶段的非定位性故障。public 与 maintenance 是一次性的冒烟失败，leave-once 是一次性的解除维护失败
+    WIDENING_FAULTS = {
+        "public": {"FAIL_SMOKE_MODE": "--mode public"},
+        "maintenance": {"FAIL_SMOKE_MODE": "--mode maintenance"},
+        "leave-once": {"DEPLOY_LEAVE_FAIL_ONCE": "1"},
+    }
+
+    @pytest.mark.parametrize(
+        "fault, persists",
+        [("public", True), ("public", False), ("maintenance", False), ("leave-once", False)],
+        ids=["public-still-failing", "public-recovered", "maintenance", "leave-once"],
+    )
+    def test_unlocated_acceptance_failure_after_narrow_recovery_widens_the_next_recovery(
+        self, tmp_path, fault, persists
+    ):
+        """按身份限定的窄范围恢复之后，维护冒烟、解除维护或普通冒烟仍失败，说明故障不只在身份漂移的应用上。
+        首次失败保持维护状态、版本引用和待恢复的正式 env 引用，并在同一把部署锁内把三个应用并入
+        started_services；下一次 rollback current 实际按三个应用恢复，不再反复只重建 NL2SQL。"""
+        env = Env(tmp_path)
+        env.set_state("ready", current="R0", previous="P")
+        path = env.root / "state/deployment.json"
+        data = json.loads(path.read_text())
+        data["pending_config_release_id"] = "R1"  # 待恢复的正式 env 引用
+        path.write_text(json.dumps(data))
+        for service in BACKENDS:
+            (env.pending / "R1/previous").mkdir(parents=True, exist_ok=True)
+            (env.pending / f"R1/previous/{service}.env").write_text(FORMAL_ENV)
+        (env.root / ".live-nl2sql").write_text("BAD")
+        extra = {"DEPLOY_FRONTEND_IMAGE": "insightweave/frontend:R0", **self.WIDENING_FAULTS[fault]}
+        first = env.run("rollback", "R0", extra=extra)
+        assert first.returncode != 0
+        assert ups(env) == ["nl2sql"]  # 第一次仍只按身份漂移恢复 NL2SQL
+        state = env.state()
+        assert (state["phase"], state["current"], state["previous"]) == ("recovery_required", "R0", "P")
+        assert state["started_services"] == ["nl2sql", "metaweave", "frontend"]
+        assert state["pending_config_release_id"] == "R1"
+        assert (env.root / "control/maintenance").exists()
+        if persists:
+            (env.root / "..fail_marker").unlink()  # 替身的冒烟失败是一次性的：去掉标记，让故障仍在
+        second = env.run("rollback", "R0", extra=extra)
+        assert ups(env)[1:] == ["metaweave nl2sql", "frontend"]  # 下一次的实际替换范围
+        state = env.state()
+        assert (state["current"], state["previous"]) == ("R0", "P")
+        if persists:
+            assert second.returncode != 0  # 故障仍在：保持维护，列表仍是三个应用
+            assert state["phase"] == "recovery_required"
+            assert state["started_services"] == ["nl2sql", "metaweave", "frontend"]
+            assert state["pending_config_release_id"] == "R1"
+            assert (env.root / "control/maintenance").exists()
+        else:
+            assert second.returncode == 0, second.stderr
+            assert state["phase"] == "ready"
+            assert "started_services" not in state and "pending_config_release_id" not in state
+            assert not (env.root / "control/maintenance").exists()
+
+    def test_replacement_failure_in_narrow_recovery_keeps_the_narrow_record(self, tmp_path):
+        """只有验收阶段的非定位性失败才扩大恢复范围：窄范围恢复在替换阶段失败时，恢复列表保持原样。"""
+        env = Env(tmp_path)
+        env.set_state("ready", current="R0", previous="P")
+        (env.root / ".live-nl2sql").write_text("BAD")
+        extra = {"DEPLOY_FRONTEND_IMAGE": "insightweave/frontend:R0"}
+        first = env.run("rollback", "R0", extra={**extra, "DEPLOY_UP_FAIL": "1"})
+        assert first.returncode != 0
+        state = env.state()
+        assert state["phase"] == "recovery_required" and state["started_services"] == ["nl2sql"]
+        second = env.run("rollback", "R0", extra=extra)  # 替身的 up 失败是一次性的
+        assert second.returncode == 0, second.stderr
+        assert ups(env) == ["nl2sql", "nl2sql"]  # 第一次的 up 已记录但失败了；下一次仍只恢复 NL2SQL
+        assert env.state()["phase"] == "ready" and "started_services" not in env.state()
+
+
+class TestDoc171Handoff:
+    def _state(self, env):
+        env.set_state("recovery_required", current="R0", previous="P")
+        path = env.root / "state/deployment.json"
+        data = json.loads(path.read_text())
+        data.update(started_services=["neo4j", "postgres"], pending_config_release_id="R1")
+        path.write_text(json.dumps(data))
+        (env.pending / "R1/previous").mkdir(parents=True, exist_ok=True)
+        for service in BACKENDS:
+            (env.pending / f"R1/previous/{service}.env").write_text(FORMAL_ENV)
+        return data
+
+    def test_handoff_atomically_removes_database_and_adds_its_consumers(self, tmp_path):
+        env = Env(tmp_path)
+        self._state(env)
+        result = env.run("handoff", "neo4j")
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == []
+        state = env.state()
+        assert state["phase"] == "recovery_required"
+        assert state["current"] == "R0" and state["previous"] == "P"
+        assert state["pending_config_release_id"] == "R1"
+        assert state["started_services"] == ["postgres", "metaweave", "nl2sql"]
+        assert state["handed_over_databases"] == ["neo4j"]  # 续跑时新消费者仍要读取它
+        assert "infra-neo4j-check" in env.calls()  # 登记前在应用网络上独立核对过
+        assert "rollback R0" in result.stdout
+
+    def test_handoff_rejects_service_outside_the_recovery_record(self, tmp_path):
+        env = Env(tmp_path)
+        before = self._state(env)
+        result = env.run("handoff", "milvus")
+        assert result.returncode != 0
+        assert env.state() == before and ups(env) == []
+
+    def test_handoff_failure_preserves_the_original_list(self, tmp_path):
+        """独立检查器没有通过时不得登记：状态与登记前完全一致。"""
+        env = Env(tmp_path)
+        before = self._state(env)
+        result = env.run("handoff", "neo4j", extra={"DEPLOY_DB_CHECK_FAIL": "neo4j"})
+        assert result.returncode != 0
+        assert "基础设施预检失败：neo4j" in result.stderr
+        assert env.state() == before and ups(env) == []
+
+
+class TestCodexFinalReview:
+    """Codex 最终审核第 1 次提出的三处问题：依赖读取不依赖尚未启动的前端、handoff 的读取边界、正常的空库。"""
+
+    MEASURED_NL2SQL = TestDoc171ReviewRound1.MEASURED_NL2SQL
+    MEASURED_ATTU = TestDoc171ReviewRound1.MEASURED_ATTU
+    NEO4J_CHANGE = ('NEO4J_dbms_usage__report_enabled: "false"', 'NEO4J_dbms_usage__report_enabled: "true"')
+    MILVUS_CHANGE = ("stop_grace_period: 30s", "stop_grace_period: 45s")
+
+    @staticmethod
+    def docker_calls(env) -> list[str]:
+        """按 docker 调用切分日志：替身为每次调用先记一行 docker …，其后直到下一次调用之前的行都属于这次调用
+        （curl 的 --write-out 和控制调用的脚本里带换行）。"""
+        calls = []
+        for line in env.calls().splitlines():
+            if line.startswith("docker "):
+                calls.append(line)
+            elif calls:
+                calls[-1] += "\n" + line
+        return calls
+
+    @classmethod
+    def first_call(cls, env, needle):
+        return next(index for index, line in enumerate(cls.docker_calls(env)) if needle in line)
+
+    def _release(self, env, tmp_path, change, **extra):
+        TestDoc17Replacement()._site(env)
+        TestDoc17Replacement()._reuse_all(env)
+        TestDoc17Replacement()._use_measured_nl2sql(env)
+        target = deploy_copy_changed(tmp_path, *change)
+        return env.run(
+            "release", "R1",
+            extra={
+                "COMPOSE_FILE": str(target / "compose.yaml"),
+                "DEPLOY_FRONTEND_IMAGE": "insightweave/frontend:R0",
+                "DEPLOY_IMAGE_ID_NL2SQL": self.MEASURED_NL2SQL,
+                **extra,
+            },
+        )
+
+    def test_database_release_does_not_depend_on_the_not_yet_started_frontend(self, tmp_path):
+        """第 1 项：前端缺失时普通发布按计划把它补起来；在那之前数据库已重建、保留消费者的首次读取必须照常进行，
+        所以读取不能经过这个尚未启动的前端。只替换计划所需的服务并成功，读取仍发生在维护期。"""
+        env = Env(tmp_path)
+        result = self._release(env, tmp_path, self.NEO4J_CHANGE, DEPLOY_ABSENT_SERVICE="frontend")
+        assert result.returncode == 0, result.stderr
+        # Neo4j（Compose 变化）、MetaWeave（没有适用的实测，联动重建）、前端（缺失，补启动）；NL2SQL 保留
+        assert ups(env) == ["--timeout 60 neo4j", "metaweave", "frontend"]
+        calls = self.docker_calls(env)
+        readiness = [index for index, line in enumerate(calls) if "/readiness" in line]
+        assert all(" exec -T nl2sql curl " in calls[index] for index in readiness)  # 在真实消费者 NL2SQL 自己的容器里读
+        enter, leave = self.first_call(env, "/_deploy/enter"), self.first_call(env, "/_deploy/leave")
+        assert len(readiness) == 2 and readiness[0] < enter < readiness[1] < leave  # 维护前探测一次，重建后首读一次
+        assert not any(" exec -T frontend " in line for line in calls)  # 前端启动之后也没有经过它读取
+        state = env.state()
+        assert (state["phase"], state["current"], state["previous"]) == ("ready", "R1", "R0")
+
+    def test_retained_nl2sql_first_read_waits_for_the_old_readiness_cache_to_expire(self, tmp_path):
+        """最终审核第 2 次第 1 项：保留的 NL2SQL 只能靠它自己的 readiness 证明读取，而成功的完整检查结果缓存 30 秒，
+        命中时返回旧的 checked_at。实测规则的 13 秒不一定覆盖这份缓存：首读之前另外等到排空完成以来的缓存必然过期，
+        这次读取才是切换之后的真实读取，而不是把旧结果或证据不足当成依赖故障。"""
+        env = Env(tmp_path)
+        result = self._release(env, tmp_path, self.NEO4J_CHANGE)
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == ["--timeout 60 neo4j", "metaweave"]
+        raw = env.calls().splitlines()
+        # 最后一条 readiness 记录是切换后的首次读取；第一条是进入维护前的探测
+        readiness = max(index for index, line in enumerate(raw) if "/readiness" in line)
+        waits = [int(line.split()[1]) for line in raw[:readiness] if line.startswith("sleep ")]
+        assert 13 in waits  # 实测规则：healthy 后等 13 秒
+        assert any(25 <= seconds <= 31 for seconds in waits)  # 另外等旧进程的 readiness 结果缓存（30 秒）过期
+        assert "保留的 NL2SQL 进程里旧的 readiness 结果过期" in result.stdout
+
+    def test_retained_attu_is_read_inside_the_attu_container(self, tmp_path):
+        """第 1 项：Attu 的基线采集和首次读取在 Attu 容器里用 Node 发出（镜像里没有 curl），不经过前端。"""
+        env = Env(tmp_path)
+        result = self._release(env, tmp_path, self.MILVUS_CHANGE, DEPLOY_IMAGE_ID_ATTU=self.MEASURED_ATTU)
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == ["--timeout 45 milvus", "metaweave"]
+        calls = self.docker_calls(env)
+        attu_requests = [line for line in calls if "node:http" in line]
+        assert len(attu_requests) == 3 and all(" exec -T attu /usr/local/bin/node -e " in line for line in attu_requests)
+        assert not any(" exec -T frontend curl " in line for line in calls)
+
+    def test_nl2sql_is_rebuilt_and_checked_in_its_new_container_when_no_source_is_registered(self, tmp_path):
+        """第 3 项：新栈只初始化平台结构和目标库，没有登记业务源。空业务数据不是故障：readiness 无从调用，
+        原本可保留的 NL2SQL 改为联动重建，重建后在新容器里用已有的只读检查器核对目标库，发布照常成功。"""
+        env = Env(tmp_path)
+        result = self._release(env, tmp_path, self.MILVUS_CHANGE, DEPLOY_NO_SOURCES="1")
+        assert result.returncode == 0, result.stderr
+        assert "nl2sql：联动重建；保留的 nl2sql 现在经 readiness 读不到知识库" in result.stdout
+        assert ups(env) == ["--timeout 45 milvus", "metaweave nl2sql attu"]  # Attu 的镜像不是实测规则里的那个，照常联动
+        calls = self.docker_calls(env)
+        check = next(index for index, line in enumerate(calls) if "build_default_infra_checkers" in line)
+        assert " exec -T nl2sql python -c " in calls[check] and "['milvus']()" in calls[check]
+        assert self.first_call(env, "/_deploy/enter") < check < self.first_call(env, "/_deploy/leave")
+        assert "/readiness" not in env.calls()
+        assert (env.state()["phase"], env.state()["current"]) == ("ready", "R1")
+
+    def test_inactive_source_does_not_block_a_database_release(self, tmp_path):
+        """最终审核第 2 次第 1 项：现场只有一条停用的数据源。readiness 对它提前返回（409），连目标库都不读，
+        不能当作数据库切换成功的前提：Neo4j 只重建一次，NL2SQL 联动重建并在新容器里核对，发布成功。"""
+        env = Env(tmp_path)
+        result = self._release(env, tmp_path, self.NEO4J_CHANGE, DEPLOY_SOURCE_INACTIVE="1")
+        assert result.returncode == 0, result.stderr
+        assert "nl2sql：联动重建；保留的 nl2sql 现在经 readiness 读不到知识库" in result.stdout
+        assert ups(env) == ["--timeout 60 neo4j", "metaweave nl2sql"]
+        assert "/readiness" not in env.calls()  # 没有对停用的源调用 readiness
+        calls = self.docker_calls(env)
+        check = next(index for index, line in enumerate(calls) if "build_default_infra_checkers" in line)
+        assert " exec -T nl2sql python -c " in calls[check] and "['neo4j']()" in calls[check]
+        assert self.first_call(env, "/_deploy/enter") < check < self.first_call(env, "/_deploy/leave")
+        assert (env.state()["phase"], env.state()["current"], env.state()["previous"]) == ("ready", "R1", "R0")
+
+    def test_attu_with_an_empty_baseline_is_rebuilt_instead_of_retained(self, tmp_path):
+        """最终审核第 2 次第 2 项：基线是空列表时，旧 Attu 的连接是否还在读目标库无从证明（它对未知的 clientId
+        也返回空列表）。写入 deploying 之前把 Attu 并入本次联动并更新最终计划；重建后的 Attu 重新建立连接，
+        正常的空集合列表可以通过，业务库为空不阻断更新。"""
+        env = Env(tmp_path)
+        result = self._release(
+            env, tmp_path, self.MILVUS_CHANGE, DEPLOY_IMAGE_ID_ATTU=self.MEASURED_ATTU, DEPLOY_ATTU_EMPTY="1"
+        )
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == ["--timeout 45 milvus", "metaweave attu"]
+        assert "attu：在 milvus 重建后保留" in result.stdout  # 计划阶段先按规则保留
+        assert "最终替换范围：milvus metaweave attu" in result.stdout and "Attu 基线是空列表" in result.stdout
+        calls = self.docker_calls(env)
+        attu_requests = [index for index, line in enumerate(calls) if "node:http" in line]
+        first_up = next(index for index, line in enumerate(calls) if " up -d " in line)
+        # 旧实例上采集基线（连接、读列表）在变更之前；重建后的新实例重新连接、读基线、做首次读取
+        assert len(attu_requests) == 5 and attu_requests[1] < first_up < attu_requests[2]
+        assert self.first_call(env, "/_deploy/leave") > attu_requests[-1]
+
+    def test_attu_result_different_from_the_baseline_still_fails_the_release(self, tmp_path):
+        """第 3 项：空结果只在前后一致时才算通过。基线非空而 Milvus 重建后读到空列表：发布失败并恢复原版本。"""
+        env = Env(tmp_path)
+        result = self._release(
+            env, tmp_path, self.MILVUS_CHANGE, DEPLOY_IMAGE_ID_ATTU=self.MEASURED_ATTU, DEPLOY_ATTU_EMPTY_AFTER_UP="1"
+        )
+        assert result.returncode != 0
+        assert "Attu 集合首次读取与基线不符" in result.stderr
+        state = env.state()
+        assert (state["phase"], state["current"], state["previous"]) == ("ready", "R0", "P")
+
+    @pytest.mark.parametrize("new_consumer_read", ["passes", "fails"])
+    def test_handoff_is_independent_of_old_consumers_and_the_continuation_checks_new_ones(
+        self, tmp_path, new_consumer_read
+    ):
+        """第 2 项：登记前用应用网络上的独立检查器核对数据库，不经过接下来要重建的旧业务进程（它们不可用时也能登记）；
+        续跑时新消费者读取被交接的数据库：读失败不写 ready，读成功才完成；不重建已手工恢复的数据库。"""
+        env = Env(tmp_path)
+        env.set_state("recovery_required", current="R0", previous="P")
+        path = env.root / "state/deployment.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "started_services": ["neo4j"]}))
+        handed = env.run("handoff", "neo4j", extra={"DEPLOY_DEPENDENCY_FAIL": "1"})  # 旧业务进程的读取不可用
+        assert handed.returncode == 0, handed.stderr
+        state = env.state()
+        assert state["started_services"] == ["metaweave", "nl2sql"]
+        assert state["handed_over_databases"] == ["neo4j"]
+        assert (state["phase"], state["current"], state["previous"]) == ("recovery_required", "R0", "P")
+        calls = self.docker_calls(env)
+        check = next(index for index, line in enumerate(calls) if "infra-neo4j-check" in line)
+        assert "['neo4j']()" in calls[check]  # 登记之前，独立检查器已在应用网络上跑过
+        assert not any("/readiness" in line or "/api/v2/sessions" in line for line in calls)
+        assert "/_deploy/enter" not in env.calls() and ups(env) == []
+        continued = env.run(
+            "rollback", "R0", extra={"DEPLOY_DB_CHECK_FAIL": "neo4j"} if new_consumer_read == "fails" else {}
+        )
+        assert ups(env) == ["metaweave nl2sql"]  # 已手工恢复的 Neo4j 不再重建
+        calls = self.docker_calls(env)
+        # 新的 NL2SQL 容器在自己的容器里读取被交接的 Neo4j（重建的消费者不看登记数据，直接用已有的检查器）
+        reads = [
+            index for index, line in enumerate(calls)
+            if "build_default_infra_checkers" in line and " exec -T nl2sql " in line
+        ]
+        assert reads and "['neo4j']()" in calls[reads[-1]]
+        read = reads[-1]
+        assert self.first_call(env, "/_deploy/enter") < read  # 读取仍在维护期
+        state = env.state()
+        if new_consumer_read == "fails":
+            assert continued.returncode != 0
+            assert "/_deploy/leave" not in env.calls()  # 读失败：入口没有开放
+            assert state["phase"] == "recovery_required"
+            assert state["started_services"] == ["metaweave", "nl2sql"]
+            assert state["handed_over_databases"] == ["neo4j"]
+            assert (env.root / "control/maintenance").exists()
+        else:
+            assert continued.returncode == 0, continued.stderr
+            assert read < self.first_call(env, "/_deploy/leave")  # 读成功之后才开放入口
+            assert (state["phase"], state["current"], state["previous"]) == ("ready", "R0", "P")
+            assert "started_services" not in state and "handed_over_databases" not in state
+            assert not (env.root / "control/maintenance").exists()
+
+    def test_source_probe_runs_once_per_plan(self, tmp_path):
+        """计划阶段只为判断能否保留 NL2SQL 探测一次：Milvus 和 Neo4j 都重建、NL2SQL 对两者都保留时，也只探测一次。
+        探测在进入维护之前完成，用的是旧进程自己的 readiness；切换之后两个库各做一次真实的首次读取。"""
+        env = Env(tmp_path)
+        TestDoc17Replacement()._site(env)
+        TestDoc17Replacement()._reuse_all(env)
+        TestDoc17Replacement()._use_measured_nl2sql(env)
+        compose = deploy_copy_changed(tmp_path, *self.MILVUS_CHANGE) / "compose.yaml"
+        compose.write_text(compose.read_text(encoding="utf-8").replace(*self.NEO4J_CHANGE), encoding="utf-8")
+        result = env.run(
+            "release", "R1",
+            extra={
+                "COMPOSE_FILE": str(compose), "DEPLOY_FRONTEND_IMAGE": "insightweave/frontend:R0",
+                "DEPLOY_IMAGE_ID_NL2SQL": self.MEASURED_NL2SQL,
+            },
+        )
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == ["--timeout 45 milvus", "--timeout 60 neo4j", "metaweave attu"]  # Attu 不是实测镜像，联动重建
+        probes = [line for line in env.calls().splitlines() if line.startswith("python ") and " usable-source " in line]
+        assert len(probes) == 1
+        calls = self.docker_calls(env)
+        readiness = [index for index, line in enumerate(calls) if "/readiness" in line]
+        enter = self.first_call(env, "/_deploy/enter")
+        leave = self.first_call(env, "/_deploy/leave")
+        assert len(readiness) == 3 and readiness[0] < enter < readiness[1] < readiness[2] < leave
+
+    @pytest.mark.parametrize(
+        ("startup", "expected_waits"),
+        [
+            ("milvus=0,neo4j=0", [3, 28, 13, 18]),  # 第二个库与第一次读取落在同一秒：缓存里的旧结果本会被当成通过
+            ("milvus=20,neo4j=8", [3, 8, 13, 10]),  # 第二个库晚于第一次读取才健康：旧结果本会被误报成故障
+        ],
+        ids=["same-second", "later-healthy"],
+    )
+    def test_second_database_read_does_not_reuse_the_first_readiness_cache(self, tmp_path, startup, expected_waits):
+        """最终审核第 3 次：同一批依次重建 Milvus 和 Neo4j，保留 NL2SQL。readiness 的成功结果按数据源缓存 30 秒，
+        不区分数据库：第一次真实读取通过后，第二个库的检查若还按排空时点算，会读到早于它切换的缓存。
+        缓存等待的下限取 max(排空完成, 上一次成功读取保留 NL2SQL 的完成时点)，只等剩余的时间，两次都是真实读取。"""
+        env = Env(tmp_path)
+        TestDoc17Replacement()._site(env)
+        TestDoc17Replacement()._reuse_all(env)
+        TestDoc17Replacement()._use_measured_nl2sql(env)
+        compose = deploy_copy_changed(tmp_path, *self.MILVUS_CHANGE) / "compose.yaml"
+        compose.write_text(compose.read_text(encoding="utf-8").replace(*self.NEO4J_CHANGE), encoding="utf-8")
+        (env.root / ".clock").write_text("0\n")
+        result = env.run(
+            "release", "R1",
+            extra={
+                "COMPOSE_FILE": str(compose), "DEPLOY_FRONTEND_IMAGE": "insightweave/frontend:R0",
+                "DEPLOY_IMAGE_ID_NL2SQL": self.MEASURED_NL2SQL,
+                # 模拟时钟与缓存：sleep 推进时钟，数据库重建按给定的秒数才 healthy，readiness 的 ready 结果缓存 30 秒
+                "DEPLOY_CLOCK_FILE": str(env.root / ".clock"), "DEPLOY_READINESS_CACHE": "30",
+                "DEPLOY_DB_STARTUP": startup,
+            },
+        )
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == ["--timeout 45 milvus", "--timeout 60 neo4j", "metaweave attu"]
+        calls = env.calls()
+        # 进入维护前探测一次，两个库各做一次真实的首次读取：三次都是真实检查，没有任何一次读到缓存
+        assert calls.count("readiness real check") == 3 and "readiness cache hit" not in calls
+        assert calls.index("readiness real check") < calls.index("/_deploy/enter")
+        waits = [int(line.split()[1]) for line in calls.splitlines() if line.startswith("sleep ")]
+        assert waits == expected_waits  # 实测等待 3 秒、13 秒各一次；缓存等待只补剩余的时间
+        assert (env.state()["phase"], env.state()["current"]) == ("ready", "R1")
+
+    @pytest.mark.parametrize(
+        ("knob", "expected"),
+        [({"DEPLOY_SOURCE_FAILED_PUBLISH": "1"}, "linked"), ({}, "retained")],
+        ids=["only-failed-publishes", "suitable-source"],
+    )
+    def test_retention_is_decided_by_what_the_old_nl2sql_reads_before_maintenance(self, tmp_path, knob, expected):
+        """最终审核第 4 次：列表里的源活跃、有过发布运行，但只有失败的发布，readiness 在读目标数据库之前就以
+        knowledge_missing 返回（目标数据库本身健康）。进入维护前先用旧 NL2SQL 自己的 readiness 探测：读不到目标库
+        就把 NL2SQL 并入联动，Neo4j 只重建一次，发布进入 ready。直接对照：源真正可用时 NL2SQL 保留。"""
+        env = Env(tmp_path)
+        result = self._release(env, tmp_path, self.NEO4J_CHANGE, **knob)
+        assert result.returncode == 0, result.stderr
+        calls = self.docker_calls(env)
+        readiness = [index for index, line in enumerate(calls) if "/readiness" in line]
+        enter = self.first_call(env, "/_deploy/enter")
+        leave = self.first_call(env, "/_deploy/leave")
+        if expected == "linked":
+            assert ups(env) == ["--timeout 60 neo4j", "metaweave nl2sql"]  # Neo4j 只重建一次
+            assert "nl2sql：联动重建；" in result.stdout and "没有读取目标数据库" in result.stdout
+            assert len(readiness) == 1 and readiness[0] < enter  # 只在维护前探测了一次，之后不再做保留读取
+            check = next(index for index, line in enumerate(calls) if "build_default_infra_checkers" in line)
+            assert " exec -T nl2sql python -c " in calls[check] and "['neo4j']()" in calls[check]
+            assert enter < check < leave  # 重建后的 NL2SQL 在自己的新容器里核对目标库，仍在维护期
+        else:
+            assert ups(env) == ["--timeout 60 neo4j", "metaweave"]
+            assert len(readiness) == 2 and readiness[0] < enter < readiness[1] < leave  # 维护前探测，重建后首读
+        state = env.state()
+        assert (state["phase"], state["current"], state["previous"]) == ("ready", "R1", "R0")
