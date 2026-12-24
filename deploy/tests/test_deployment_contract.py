@@ -247,7 +247,11 @@ class TestDeployRuntimeFiles:
 # 时构建"成功"并继续到候选预检。doc 17 起 ci.sh 把基线核对的内嵌脚本和清单、构建输入两个工具
 # 交给解释器执行，替身把这些调用转给真实的系统 python（工具只用标准库）。
 CI_TOOL_STUB = """#!/bin/bash
-echo "$PWD|$(basename "$0") $*" >> "$CI_PROBE_CALLS"
+if [ "$(basename "$0")" = node ] && [ "$1" = --input-type=module ]; then
+  echo "$PWD|node validate-api-base-url" >> "$CI_PROBE_CALLS"
+else
+  echo "$PWD|$(basename "$0") $*" >> "$CI_PROBE_CALLS"
+fi
 case "$(basename "$0")" in
   python|ci-python)
     if [[ " $* " == *" -m pytest "* ]]; then
@@ -258,7 +262,11 @@ case "$(basename "$0")" in
     [[ " $* " == *" -m pytest src/tests/db_deepagent "* ]] && exit "${CI_CORE_EXIT:-0}"
     if [ "$1" = -B ]; then exec /usr/bin/python3 -B "${@:2}"; fi
     case "$1" in -|*.py) exec /usr/bin/python3 "$@" ;; esac ;;
-  node) [ "$1" != --version ] || echo "${CI_NODE_VERSION:-v22.23.0}" ;;
+  node)
+    if [ "$1" = --version ]; then echo "${CI_NODE_VERSION:-v22.23.0}"; exit 0; fi
+    # 地址校验直接跑真实 node 与真实 apiBaseUrl.ts；测试套件等其他 node 调用仍由替身跳过
+    if [ "$1" = --input-type=module ]; then exec "__REAL_NODE__" "$@"; fi
+    exit 0 ;;
   docker)
     case "$1" in
       image) echo "sha256:$(printf '%s' "${@: -1}" | sha256sum | cut -d' ' -f1)"; exit 0 ;;
@@ -327,8 +335,21 @@ def make_ci_repo(tmp_path, scripts=("ci.sh", "check.sh")):
         target.write_bytes((REPO_ROOT / "deploy" / "scripts" / name).read_bytes())
     if "ci.sh" in scripts:
         seed_build_inputs(repo)
+        (repo / "frontend/package.json").write_text(
+            '{"name":"ci-fixture","private":true,"type":"module"}\n', encoding="utf-8"
+        )
+        api_ts = repo / "frontend/src/api/apiBaseUrl.ts"
+        api_ts.parent.mkdir(parents=True, exist_ok=True)
+        api_ts.write_bytes((REPO_ROOT / "frontend/src/api/apiBaseUrl.ts").read_bytes())
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    real_node = shutil.which("node")
+    assert real_node, "测试需要 PATH 上有真实 node 来执行 apiBaseUrl.ts 校验"
+    node_ver = subprocess.run(
+        [real_node, "--version"], check=True, capture_output=True, text=True
+    ).stdout.strip().lstrip("v")
+    major, minor = (int(x) for x in node_ver.split(".")[:2])
+    assert (major, minor) >= (22, 18), f"apiBaseUrl.ts 类型剥离校验需要 Node >=22.18，当前 {node_ver}"
     calls = tmp_path / "calls.log"
     for path in (
         bin_dir / "ci-python",
@@ -340,7 +361,7 @@ def make_ci_repo(tmp_path, scripts=("ci.sh", "check.sh")):
         repo / "metaweave/.venv/bin/python",
     ):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(CI_TOOL_STUB)
+        path.write_text(CI_TOOL_STUB.replace("__REAL_NODE__", real_node))
         path.chmod(0o755)
     for name in (
         "frontend/src/probe.test.cjs",
@@ -379,13 +400,24 @@ def make_ci_repo(tmp_path, scripts=("ci.sh", "check.sh")):
     }
     Path(env["TMPDIR"]).mkdir()
     if "ci.sh" in scripts:
-        dev_root = tmp_path / "dev"
-        frontend_env = dev_root / "frontend" / ".env.docker.local"
-        frontend_env.parent.mkdir(parents=True)
+        prod_root = tmp_path / "prod-config"
+        prod_root.mkdir(parents=True, exist_ok=True)
+        frontend_env = prod_root / "frontend.env"
         frontend_env.write_text(
             'VITE_API_BASE_URL="http://127.0.0.1:18081"\n'
-            "VITE_NL2SQL_API_BASE_URL=http://127.0.0.1:18082 # NL2SQL\n"
+            "VITE_NL2SQL_API_BASE_URL=http://127.0.0.1:18082 # NL2SQL\n",
+            encoding="utf-8",
         )
+        dev_root = tmp_path / "dev-decoy"
+        docker_local = dev_root / "frontend" / ".env.docker.local"
+        docker_local.parent.mkdir(parents=True)
+        docker_local.write_text(
+            "VITE_API_BASE_URL=http://127.0.0.1:19991\n"
+            "VITE_NL2SQL_API_BASE_URL=http://127.0.0.1:19992\n",
+            encoding="utf-8",
+        )
+        env["INSIGHTWEAVE_PROD_CONFIG_ROOT"] = str(prod_root)
+        # 故意保留旧变量且指向不同值，验证发布完全不读旧来源
         env["INSIGHTWEAVE_DEV_PROJECT_ROOT"] = str(dev_root)
         env["INSIGHTWEAVE_ENV_SYNC_PYTHON"] = sys.executable
     return repo, calls, env
@@ -505,34 +537,11 @@ class TestCiSh:
 
     def test_dirty_tree_refused_without_skip(self, tmp_path):
         """自建脏仓库：与宿主树状态无关（CI 的 checkout 是干净的）。"""
-        import os as _os
-        import subprocess as _sp
-
-        repo = tmp_path / "dirty-repo"
-        (repo / "deploy" / "scripts").mkdir(parents=True)
-        _sp.run(["git", "init", "-q", str(repo)], check=True)
-        # 干净源码检查位于 check.sh，ci.sh 经它拒绝；两个脚本都取已提交版本。
-        for name in ("ci.sh", "check.sh"):
-            committed = _sp.run(
-                ["git", "-C", str(REPO_ROOT), "show", f"HEAD:deploy/scripts/{name}"],
-                check=True,
-                stdout=_sp.PIPE,
-            ).stdout
-            (repo / "deploy" / "scripts" / name).write_bytes(committed)
-        sh = repo / "deploy" / "scripts" / "ci.sh"
+        repo, _calls, env = make_ci_repo(tmp_path)
+        # doc 18 起前端生产配置校验在 check.sh all 之前，先让仓库仅因未跟踪文件而脏。
         (repo / "untracked.txt").write_text("x", encoding="utf-8")
-        env = {
-            **_os.environ,
-            "INSIGHTWEAVE_CI_PYTHON": "/usr/bin/python3",
-            "REPO_ROOT": str(repo),
-        }
-        r = _sp.run(
-            ["bash", str(sh), "probe-rid", "--bootstrap"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
+        r = run_ci_script(
+            repo / "deploy/scripts/ci.sh", env, "probe-rid", "--bootstrap"
         )
         assert r.returncode != 0
         assert "干净" in r.stderr or "不干净" in r.stderr
@@ -589,11 +598,12 @@ class TestCiSh:
             assert builds and commands.index(core[0]) < commands.index(builds[0])
             assert "镜像构建失败" in result.stderr
 
-    def test_frontend_build_reads_current_development_env(self, tmp_path):
+    def test_frontend_build_reads_production_env_and_ignores_dev_and_ambient_env(self, tmp_path):
         repo, calls, env = make_ci_repo(tmp_path)
         env["CI_BUILD_EXIT"] = "0"
         env["VITE_API_BASE_URL"] = "http://127.0.0.1:18888"
         env["VITE_NL2SQL_API_BASE_URL"] = "http://127.0.0.1:18889"
+        env.pop("INSIGHTWEAVE_DEV_PROJECT_ROOT")  # 没有旧变量也能发布
         result = run_ci_script(repo / "deploy/scripts/ci.sh", env, "probe-rid", "--bootstrap")
         builds = build_calls(calls.read_text())
         assert len(builds) == 3, result.stderr
@@ -601,14 +611,16 @@ class TestCiSh:
         assert builds[2].split(" -f ", 1)[1].split(" ", 1)[0].endswith("/frontend/Dockerfile")
         assert "--build-arg VITE_API_BASE_URL=http://127.0.0.1:18081" in builds[2]
         assert "--build-arg VITE_NL2SQL_API_BASE_URL=http://127.0.0.1:18082" in builds[2]
+        assert "19991" not in builds[2] and "18888" not in builds[2]
         assert f"--build-arg APP_GIT_SHA={git(repo, 'rev-parse', 'HEAD')}" in builds[2]
 
     @pytest.mark.parametrize("missing_file", [True, False])
-    def test_missing_frontend_build_config_stops_before_docker(
+    def test_missing_frontend_build_config_stops_before_tests_and_docker(
         self, tmp_path, missing_file
     ):
         repo, calls, env = make_ci_repo(tmp_path)
-        path = Path(env["INSIGHTWEAVE_DEV_PROJECT_ROOT"]) / "frontend" / ".env.docker.local"
+        path = Path(env["INSIGHTWEAVE_PROD_CONFIG_ROOT"]) / "frontend.env"
+        assert Path(env["INSIGHTWEAVE_DEV_PROJECT_ROOT"], "frontend/.env.docker.local").is_file()
         if missing_file:
             path.unlink()
         else:
@@ -617,10 +629,125 @@ class TestCiSh:
             )
         result = run_ci_script(repo / "deploy/scripts/ci.sh", env, "probe-rid", "--bootstrap")
         assert result.returncode != 0
-        assert ".env.docker.local" in result.stderr
+        assert "frontend.env" in result.stderr
         if not missing_file:
             assert "VITE_NL2SQL_API_BASE_URL" in result.stderr
-        assert "|docker buildx build " not in calls.read_text()
+        log = calls.read_text() if calls.exists() else ""
+        assert "|docker buildx build " not in log
+        assert " -m pytest " not in log and "npm ci " not in log  # 在 check.sh all 之前停止
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://example.com/api",
+            "https://example.com/",
+            "ftp://example.com",
+            "https://EXAMPLE.com",
+        ],
+    )
+    def test_invalid_frontend_origin_stops_before_tests_and_build(self, tmp_path, url):
+        repo, calls, env = make_ci_repo(tmp_path)
+        path = Path(env["INSIGHTWEAVE_PROD_CONFIG_ROOT"]) / "frontend.env"
+        path.write_text(
+            f'VITE_API_BASE_URL="{url}"\nVITE_NL2SQL_API_BASE_URL=http://127.0.0.1:18082\n',
+            encoding="utf-8",
+        )
+        result = run_ci_script(repo / "deploy/scripts/ci.sh", env, "probe-rid", "--bootstrap")
+        assert result.returncode != 0
+        assert "VITE_API_BASE_URL" in result.stderr and "frontend.env" in result.stderr
+        assert url not in result.stdout + result.stderr
+        log = calls.read_text() if calls.exists() else ""
+        assert " -m pytest " not in log and build_calls(log) == []
+
+    def test_frontend_url_with_credentials_error_does_not_leak_secret(self, tmp_path):
+        repo, calls, env = make_ci_repo(tmp_path)
+        secret = "s3cret-passw0rd"
+        path = Path(env["INSIGHTWEAVE_PROD_CONFIG_ROOT"]) / "frontend.env"
+        path.write_text(
+            f"VITE_API_BASE_URL=https://user:{secret}@example.com\n"
+            "VITE_NL2SQL_API_BASE_URL=http://127.0.0.1:18082\n",
+            encoding="utf-8",
+        )
+        result = run_ci_script(repo / "deploy/scripts/ci.sh", env, "probe-rid", "--bootstrap")
+        assert result.returncode != 0
+        assert secret not in result.stdout + result.stderr
+        assert build_calls(calls.read_text() if calls.exists() else "") == []
+
+    @pytest.mark.parametrize("value", [None, "", "relative/prod-config", "."])
+    def test_prod_config_root_must_be_set_and_absolute_before_tests(self, tmp_path, value):
+        repo, calls, env = make_ci_repo(tmp_path)
+        if value is None:
+            env.pop("INSIGHTWEAVE_PROD_CONFIG_ROOT")
+        else:
+            env["INSIGHTWEAVE_PROD_CONFIG_ROOT"] = value
+        result = subprocess.run(
+            ["bash", str(repo / "deploy/scripts/ci.sh"), "probe-rid", "--bootstrap"],
+            capture_output=True, text=True, timeout=60, check=False,
+            env=env, cwd=str(tmp_path),  # 让相对路径指向存在的目录也不被接受
+        )
+        assert result.returncode != 0
+        assert "INSIGHTWEAVE_PROD_CONFIG_ROOT" in result.stderr
+        log = calls.read_text() if calls.exists() else ""
+        assert " -m pytest " not in log and build_calls(log) == []
+
+    def test_never_falls_back_to_frontend_env_inside_checkout(self, tmp_path):
+        repo, calls, env = make_ci_repo(tmp_path)
+        (repo / ".gitignore").write_text(
+            (repo / ".gitignore").read_text() + "deploy/env/production/\n"
+        )
+        commit(repo, "ignore production dir in fixture")
+        decoy = repo / "deploy/env/production/frontend.env"
+        decoy.parent.mkdir(parents=True, exist_ok=True)
+        decoy.write_text(
+            "VITE_API_BASE_URL=http://127.0.0.1:17771\n"
+            "VITE_NL2SQL_API_BASE_URL=http://127.0.0.1:17772\n",
+            encoding="utf-8",
+        )
+        env["CI_BUILD_EXIT"] = "0"
+        result = run_ci_script(repo / "deploy/scripts/ci.sh", env, "probe-rid", "--bootstrap")
+        assert result.returncode == 0, result.stderr
+        log = calls.read_text()
+        assert "--build-arg VITE_API_BASE_URL=http://127.0.0.1:18081" in log
+        assert "17771" not in log
+
+        calls.unlink()
+        Path(env["INSIGHTWEAVE_PROD_CONFIG_ROOT"], "frontend.env").unlink()
+        result = run_ci_script(repo / "deploy/scripts/ci.sh", env, "probe-rid-2", "--bootstrap")
+        assert result.returncode != 0
+        assert "frontend.env" in result.stderr
+        log = calls.read_text() if calls.exists() else ""
+        assert build_calls(log) == [] and " -m pytest " not in log
+
+    def test_modifying_removing_dev_env_files_keeps_frontend_digest_unchanged(self, tmp_path):
+        repo, calls, env = make_ci_repo(tmp_path)
+        deploy_root = registered_baseline(tmp_path, repo, env)
+        base_manifest = json.loads(
+            (deploy_root / "releases/base-rid/manifest.json").read_text(encoding="utf-8")
+        )
+        dev_root = Path(env["INSIGHTWEAVE_DEV_PROJECT_ROOT"])
+        for svc in ("metaweave", "nl2sql"):
+            target = dev_root / svc / ".env"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("BROKEN_LINE_WITHOUT_EQUALS\n", encoding="utf-8")
+        target = dev_root / "frontend/.env"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("VITE_API_BASE_URL=not-a-url\n", encoding="utf-8")
+        (dev_root / "frontend/.env.docker.local").unlink()
+
+        calls.unlink()
+        manifest_out = tmp_path / "candidate-dev-changed.json"
+        result = run_ci_script(
+            repo / "deploy/scripts/ci.sh",
+            {**env, "CI_BUILD_EXIT": "0", "MANIFEST_OUT": str(manifest_out)},
+            "next-rid", "--base-release", "base-rid",
+        )
+        assert result.returncode == 0, result.stderr
+        assert build_images(calls.read_text()) == []
+        data = json.loads(manifest_out.read_text(encoding="utf-8"))
+        for app in ("metaweave", "nl2sql", "frontend"):
+            assert data["applications"][app]["build_input_sha256"] == (
+                base_manifest["applications"][app]["build_input_sha256"]
+            )
 
     # ---------------------------------------------------------------- doc 17 §4.3：模式、基线核对与构建计划
 
@@ -729,7 +856,7 @@ class TestCiSh:
     def test_base_release_builds_frontend_when_a_vite_address_changes(self, tmp_path):
         repo, calls, env = make_ci_repo(tmp_path)
         registered_baseline(tmp_path, repo, env)
-        path = Path(env["INSIGHTWEAVE_DEV_PROJECT_ROOT"]) / "frontend" / ".env.docker.local"
+        path = Path(env["INSIGHTWEAVE_PROD_CONFIG_ROOT"]) / "frontend.env"
         path.write_text(
             'VITE_API_BASE_URL="http://127.0.0.1:18081"\nVITE_NL2SQL_API_BASE_URL=http://127.0.0.1:18083\n',
             encoding="utf-8",
@@ -1020,6 +1147,115 @@ class TestCheckSh:
         result = run_ci_script(repo / "deploy/scripts/check.sh", env, "frontend")
         assert result.returncode != 0 and "Node 22" in result.stderr
         assert not real_work(calls.read_text())  # 只做了版本探测，没有安装依赖
+
+    def test_force_added_env_or_extra_production_files_fail_in_check_sh(self, tmp_path):
+        """忽略规则挡不住 git add -f：check.sh 必须在跑任何套件之前拒绝已跟踪实值（doc 18 §4）。"""
+        for index, bad_rel in enumerate(
+            [
+                "deploy/env/production/frontend.env",
+                "deploy/env/production/metaweave.env",
+                "deploy/env/production/nl2sql.env",
+                "deploy/env/production/overrides/metaweave.env",
+                "deploy/env/production/overrides/nl2sql.env",
+                "deploy/env/production/other.env.example",
+                "deploy/env/production/notes.txt",
+                "metaweave/.env",
+                "nl2sql/.env.local",
+                "config/custom.env",
+            ]
+        ):
+            case_dir = tmp_path / f"case-{index}"
+            case_dir.mkdir()
+            repo, calls, case_env = make_ci_repo(case_dir)
+            (repo / ".gitignore").write_text("*.env\n", encoding="utf-8")
+            git(repo, "add", ".gitignore")
+            git(repo, "commit", "-qm", "ignore env")
+            target = repo / bad_rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("DUMMY=s3cret-must-not-leak\n", encoding="utf-8")
+            git(repo, "add", "-f", bad_rel)
+            git(repo, "commit", "-qm", "force add env")
+            result = run_ci_script(
+                repo / "deploy/scripts/check.sh", case_env, "nl2sql"
+            )
+            assert result.returncode != 0
+            assert bad_rel in result.stderr, result.stderr
+            assert "s3cret-must-not-leak" not in result.stdout + result.stderr
+            assert not calls.exists()  # 未进入任何套件或外部工具调用
+
+    @pytest.mark.parametrize(
+        "bad_rel",
+        [
+            "deploy/env/production/测试.env",
+            "部署/服务.env",
+            "deploy/env/production/说明.txt",
+            'deploy/env/production/双"引号.env',
+            "deploy/env/production/反\\斜杠.env",
+            "deploy/env/production/带 空格/值.env",
+            "deploy/env/production/换\n行.env",
+        ],
+    )
+    def test_non_ascii_and_special_tracked_paths_cannot_bypass_gate(self, tmp_path, bad_rel):
+        """git ls-files 默认对非 ASCII、双引号等路径加引号转义；必须按 -z 原始路径逐条检查。"""
+        repo, calls, case_env = make_ci_repo(tmp_path)
+        (repo / ".gitignore").write_text("*.env\n", encoding="utf-8")
+        git(repo, "add", ".gitignore")
+        git(repo, "commit", "-qm", "ignore env")
+        target = repo / bad_rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("DUMMY=s3cret-special-value\n", encoding="utf-8")
+        git(repo, "add", "-f", bad_rel)
+        git(repo, "commit", "-qm", "force add special env path")
+        result = run_ci_script(repo / "deploy/scripts/check.sh", case_env, "nl2sql")
+        assert result.returncode != 0, f"应拒绝已跟踪路径：{bad_rel!r}"
+        assert bad_rel in result.stderr
+        assert "s3cret-special-value" not in result.stdout + result.stderr
+        assert not calls.exists()
+        assert list(Path(case_env["TMPDIR"]).iterdir()) == []  # 失败退出后临时列表已清理
+
+    def test_git_ls_files_failure_blocks_before_suites_and_cleans_temp(self, tmp_path):
+        repo, calls, env = make_ci_repo(tmp_path, scripts=("check.sh",))
+        fake_bin = tmp_path / "fake-git-bin"
+        fake_bin.mkdir()
+        real_git = shutil.which("git")
+        wrapper = fake_bin / "git"
+        wrapper.write_text(
+            '#!/usr/bin/env bash\n'
+            'if [ "${1:-}" = "ls-files" ]; then\n'
+            '  echo "simulated ls-files failure" >&2\n'
+            "  exit 128\n"
+            "fi\n"
+            f'exec "{real_git}" "$@"\n',
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        env["PATH"] = f"{fake_bin}:{env['PATH']}"
+        result = run_ci_script(repo / "deploy/scripts/check.sh", env, "nl2sql")
+        assert result.returncode != 0
+        assert "无法读取 Git 已跟踪文件列表" in result.stderr
+        assert "simulated ls-files failure" in result.stderr
+        assert not calls.exists()
+        assert list(Path(env["TMPDIR"]).iterdir()) == []
+
+    def test_allowed_templates_pass_check_sh_tracked_file_gate(self, tmp_path):
+        repo, calls, env = make_ci_repo(tmp_path, scripts=("check.sh",))
+        for rel in (
+            "deploy/env/production/frontend.env.example",
+            "deploy/env/production/metaweave.env.example",
+            "deploy/env/production/nl2sql.env.example",
+            "deploy/env/production/overrides/metaweave.env.example",
+            "deploy/env/production/overrides/nl2sql.env.example",
+            "frontend/.env.example",
+            "metaweave/.env.template",
+            "部署目录/普通配置.txt",
+        ):
+            target = repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("# placeholder\n", encoding="utf-8")
+        commit(repo, "add allowed templates")
+        result = run_ci_script(repo / "deploy/scripts/check.sh", env, "nl2sql")
+        assert result.returncode == 0, result.stderr
+        assert suites_run(repo, calls.read_text().splitlines()) == ["nl2sql"]
 
 
 # ---------------------------------------------------------------- 任务 2B
@@ -1394,6 +1630,19 @@ class TestDockerignore:
             assert not re.search(
                 rf"^{re.escape(needed)}/?$", text, re.MULTILINE
             ), f"误排除 {needed} 整目录"
+        lines = text.splitlines()
+        assert "**/*.env" in lines
+        assert "deploy/env/production/" in lines
+
+
+PRODUCTION_TEMPLATES = (
+    "deploy/env/production/frontend.env.example",
+    "deploy/env/production/metaweave.env.example",
+    "deploy/env/production/nl2sql.env.example",
+    "deploy/env/production/overrides/metaweave.env.example",
+    "deploy/env/production/overrides/nl2sql.env.example",
+)
+PRODUCTION_REAL_FILES = tuple(p[: -len(".example")] for p in PRODUCTION_TEMPLATES)
 
 
 class TestEnvTemplates:
@@ -1430,7 +1679,14 @@ class TestEnvTemplates:
 
         from dotenv.parser import parse_stream
 
-        path = REPO_ROOT / "deploy" / "env" / f"{name}.env.example"
+        path = (
+            REPO_ROOT
+            / "deploy"
+            / "env"
+            / "production"
+            / "overrides"
+            / f"{name}.env.example"
+        )
         bindings = parse_stream(io.StringIO(path.read_text(encoding="utf-8")))
         assert not any(binding.error for binding in bindings), name
         return {
@@ -1479,3 +1735,77 @@ class TestEnvTemplates:
         assert self._override_template("nl2sql")["NL2SQL_ALLOWED_HOSTS"] == (
             "localhost,127.0.0.1"
         )
+
+    def test_five_templates_exist_and_base_templates_are_valid_and_disjoint(self):
+        from deploy.scripts.prepare_app_env import load_parser, read_env_file
+
+        env_dir = REPO_ROOT / "deploy" / "env"
+        assert sorted(p.name for p in env_dir.iterdir()) == ["deploy.env.example", "production"]
+        for rel in PRODUCTION_TEMPLATES:
+            assert (REPO_ROOT / rel).is_file(), rel
+        parse_stream = load_parser()
+        for service in ("metaweave", "nl2sql"):
+            prod_dir = REPO_ROOT / "deploy" / "env" / "production"
+            base = read_env_file(
+                parse_stream,
+                service,
+                prod_dir / f"{service}.env.example",
+                "生产基础模板",
+            )
+            assert base, service
+            override = self._override_template(service)
+            assert not (set(base) & set(override)), service
+        frontend = read_env_file(
+            parse_stream,
+            "frontend",
+            REPO_ROOT / "deploy" / "env" / "production" / "frontend.env.example",
+            "前端生产模板",
+        )
+        assert set(frontend) == {"VITE_API_BASE_URL", "VITE_NL2SQL_API_BASE_URL"}
+        assert all(v.startswith("http") for v in frontend.values())
+
+    def test_gitignore_allows_only_five_production_templates(self, tmp_path):
+        """只查 check-ignore 非零退出码（-q，不带 -v）：模板不被忽略，实值与其他文件都被忽略。"""
+        repo = tmp_path / "ignore-check"
+        repo.mkdir()
+        (repo / ".gitignore").write_text(
+            (REPO_ROOT / ".gitignore").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        git(repo, "init")
+        other_untracked = (
+            "deploy/env/production/other.env.example",
+            "deploy/env/production/notes.txt",
+            "deploy/env/production/overrides/other.txt",
+            "frontend/.env",
+            "metaweave/.env",
+            "nested/deep/custom.env",
+        )
+        for rel in (*PRODUCTION_REAL_FILES, *PRODUCTION_TEMPLATES, *other_untracked):
+            target = repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("PLACEHOLDER=1\n", encoding="utf-8")
+
+        for rel in (*PRODUCTION_REAL_FILES, *other_untracked):
+            ignored = subprocess.run(
+                ["git", "-C", str(repo), "check-ignore", "-q", "--", rel],
+                check=False,
+            ).returncode
+            assert ignored == 0, f"应被忽略：{rel}"
+        for rel in (*PRODUCTION_TEMPLATES, ".gitignore"):
+            ignored = subprocess.run(
+                ["git", "-C", str(repo), "check-ignore", "-q", "--", rel],
+                check=False,
+            ).returncode
+            assert ignored != 0, f"不应被忽略：{rel}"
+
+        others = subprocess.run(
+            ["git", "-C", str(repo), "ls-files", "--others", "--exclude-standard"],
+            check=True, capture_output=True, text=True,
+        ).stdout.splitlines()
+        assert sorted(others) == sorted((*PRODUCTION_TEMPLATES, ".gitignore"))
+        git(repo, "add", "-A")
+        tracked = subprocess.run(
+            ["git", "-C", str(repo), "ls-files"],
+            check=True, capture_output=True, text=True,
+        ).stdout.splitlines()
+        assert sorted(tracked) == sorted((*PRODUCTION_TEMPLATES, ".gitignore"))

@@ -291,7 +291,7 @@ curl --noproxy '*' -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18080/  
 
 - 镜像是构建产物，没有"启动"一说。`frontend` 没在运行不是普通新版本发布的硬性前提，发布会按目标版本保留或启动它。
 - **doc 17 起按构建输入摘要决定构建范围，Doc 17.1 起七个服务按实际差异决定替换范围**（[doc 17.1](../docs/17.1_七服务按变更发布修订方案.md)）：与 `current` 摘要相同的应用沿用镜像，只构建有变化的应用；常规服务 Compose 与相对路径挂载文件变化按服务重建，数据库按实测联动表保留或重建消费者。服务集合、基础服务镜像、现有持久卷换绑和现有网络定义变化仍须独立维护。按 doc 16 登记的旧快照没有摘要，第一次发布会构建三个应用。
-- **发布会读取开发工作区的配置（doc 16 起）。** Runner 的 `.env` 提供 `INSIGHTWEAVE_DEV_PROJECT_ROOT` 和 `INSIGHTWEAVE_ENV_SYNC_PYTHON`；发布时读取开发工作区的 `metaweave/.env`、`nl2sql/.env`（生成两个后端的正式 env）和 `frontend/.env.docker.local`（两个 API 地址作为构建参数进入前端镜像）。合并前只核对这些文件对 `iw-runner` 可读：`sudo -u iw-runner test -r <文件>`。需要确认某个取值时只读那一个字段。读不到时发布会在构建之前停止，不替换容器。详见部署手册「修改配置」。
+- **发布会读取生产配置目录的独立文件（doc 18；真机阶段 5 切换后生效）。** Runner 的 `.env` 提供 `INSIGHTWEAVE_PROD_CONFIG_ROOT`（本机 `/opt/projects/insightweave/deploy/env/production`，绝对路径）和 `INSIGHTWEAVE_ENV_SYNC_PYTHON`；发布时读取该目录的 `metaweave.env`、`nl2sql.env` 及 `overrides/metaweave.env`、`overrides/nl2sql.env`（合并生成两个后端的候选 env，override 同名优先）和 `frontend.env`（两个 API 地址经 `validateApiBaseUrl` 校验后作为构建参数进入前端镜像）。不读取开发工作区 `.env`、`frontend/.env.docker.local` 或 runtime 的旧 `config/overrides/`。合并前只核对这五份文件对 `iw-runner` 可读（`sudo -u iw-runner test -r <文件>`，权限为 `paul:iw-runner`、`0640`）。需要确认某个取值时只读那一个字段，不打印值。读不到或校验失败时发布会在测试与构建之前停止，不替换容器。阶段 5 尚未在现场完成前，以现场实际运行的新旧提交为准。详见部署手册「修改配置」。
 - 其他项目的停止容器不需要启动。
 - 只启动 Docker Desktop 不会让发布脚本恢复整套已停止的服务。容器没有自己起来时先报告，由维护者决定怎么恢复；自动启动设置不是必须开启的功能。
 - 必要条件不满足时不要自行 `compose up`、`bootstrap`、`prune` 或重启引擎。报告，等维护者决定。
@@ -368,7 +368,7 @@ curl --noproxy '*' -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18080/  
 
 doc 16 起 `deployment.json` 还可能有 `pending_config_release_id`：非空表示更新正式配置时被打断，不算就绪，处理见部署手册「追踪、重试与暂停」。
 
-改过前端构建配置（`frontend/.env.docker.local`）时，另核对两个地址确实进入了镜像。构建参数的实际取值看私有运行 release 日志里前端构建的那一步，BuildKit 会把 `RUN` 行里的变量展开成实际值；再从入口取 `index.html` 引用的 JS，核对其中的地址和构建信息里的提交前 7 位。
+改过前端生产构建配置（`deploy/env/production/frontend.env`）时，另核对两个地址确实进入了镜像。构建参数的实际取值看私有运行 release 日志里前端构建的那一步，BuildKit 会把 `RUN` 行里的变量展开成实际值；再从入口取 `index.html` 引用的 JS，核对其中的地址和构建信息里的提交前 7 位。
 
 一次普通发布前后，逐个核对发布计划中的七个服务：选中服务的容器已替换且配置、镜像、原卷和依赖读取正确，保留服务的容器 ID 与发布前一致。仅改应用代码或文档时，四个基础服务不应被重建；基础服务配置变化按 Doc 17.1 只影响所属服务及需联动的消费者。
 
@@ -438,7 +438,7 @@ gh run view <候选的私有运行ID> --repo $PRIV --log | grep -E 'SOURCE_SHA:|
 | 暂停自动发布 | 停用通知工作流，读回 `disabled_manually` → 按第 4 节的方法查公开仓的通知和私有仓的部署里有没有未结束的运行，排队中的也算 → 已经发出的请求要等它正常收尾，停用不会取消正在执行的部署 → 然后才能开始维护 | [部署手册](README.md)的"追踪、重试与暂停"；doc 15 §8.5 |
 | 手动回退 | 先暂停自动发布 → 按运维说明，把回退工具检出固定到本机运维 README 记录的、已核验且支持 Doc 17.1 的工具提交并核对（不取 current 的来源提交）→ 用那份工具里的 `deploy.sh rollback` 回退，目标只能是 current 或 previous；存在 `started_services` 时先恢复 current → 核对现场 | [部署手册](README.md)的"手动发布/回退"；doc 15 §8.4；Doc 17.1 §3.3；本机 `/home/iw-runner/insightweave-ops/README.md` |
 | 恢复自动发布 | 确认维护已经结束、现场是 `ready`、main 没有变，按第 4 节的方法确认没有未结束的运行，也没有未决的发送 → 启用通知，读回 `active` → 需要发布时，重跑 main 的来源 CI，或合并修复 PR | doc 15 §8.5 |
-| 修改运行配置 | doc 16 起，运行目录里的 `config/*.env` 由每次发布从开发工作区的 `.env` 和 `config/overrides/` 生成，不要手工编辑。改了开发 `.env`、覆盖文件或 `frontend/.env.docker.local` 之后：后端容器要重新创建才生效（doc 17 起不重新构建镜像，只替换配置有变化的后端；改的是前端两个地址时重建前端镜像）。经授权按手册里只改配置时的发布重跑私有部署，或者随下一次代码发布。只改配置不会升级代码 | [部署手册](README.md)的"修改配置" |
+| 修改运行配置 | 运行目录里的 `config/*.env` 由每次发布生成，不要手工编辑。doc 18 起修改 `INSIGHTWEAVE_PROD_CONFIG_ROOT` 下的生产基础文件或 `overrides/`（前端地址改 `frontend.env`）后：后端配置变化只替换对应后端容器并复用镜像；前端地址变化重建前端镜像和容器；后端同名键以 override 为准。仅保存生产文件不触发部署，经授权按手册里只改配置时的发布完整重跑私有部署，或者随下一次代码发布。只改配置不会升级代码，回退不会改写这五份源文件 | [部署手册](README.md)的"修改配置" |
 
 - 回退之后默认保持通知停用，由维护者决定何时恢复。暂停期间完成的 CI 不保证补发。
 - 现场是 `deploying`、`recovery_required` 或状态不明时，先核实再处理。不删除数据卷，不强行放开维护状态。
@@ -454,7 +454,7 @@ gh run view <候选的私有运行ID> --repo $PRIV --log | grep -E 'SOURCE_SHA:|
 | `DEPLOY_TRIGGER_TOKEN` | 公开仓环境 `deployment-dispatch` 的 Secret | 通知工作流用它请求私有仓部署 | 本流程不读取，不更换，不索要 |
 | `GITHUB_TOKEN` | 每个 job 自动生成 | 私有 verify 读取本次运行的记录；检出代码 | 由工作流自动提供，无需配置 |
 | `SOURCE_READ_TOKEN` | 私有仓的可选 Secret | 公开查询被限流时使用的只读身份 | 编写本清单时没有配置（现场确认），限流靠事后重跑处理。要配置须由维护者决定，不自行创建或修改 |
-| 开发工作区的 `metaweave/.env`、`nl2sql/.env`、`frontend/.env.docker.local` | 开发工作区（被 Git 和构建上下文忽略） | 每次发布在 Runner 上读取：前两份生成后端的正式 env，后一份提供前端构建参数 | 本流程不读取、不打印内容，只核对这些文件对 `iw-runner` 可读。需要确认某个取值时只读那一个字段，不改这些文件 |
+| 生产目录的五份文件：`frontend.env`、`metaweave.env`、`nl2sql.env`、`overrides/metaweave.env`、`overrides/nl2sql.env` | `INSIGHTWEAVE_PROD_CONFIG_ROOT`（被 Git 和 Docker 构建上下文忽略；只跟踪五份 `.env.example` 模板） | 每次发布在 Runner 上读取：两份后端基础文件与两份 override 生成后端候选 env，`frontend.env` 提供前端构建地址 | 本流程不读取、不打印内容，只核对这些文件对 `iw-runner` 可读。需要确认某个取值时只读那一个字段，不改这些文件。开发工作区的同名 `.env` 不参与发布 |
 
 本流程默认不打开 `deploy.env`、`config/*.env` 或 Runner 的 `.env`，不运行会输出令牌的命令。维护者另有明确的配置维护任务时，按其授权限定的必要操作执行，同样不泄露内容。任何时候都不让维护者在聊天里粘贴令牌。
 

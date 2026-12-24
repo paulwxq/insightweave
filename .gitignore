@@ -82,3 +82,13 @@ deploy/logs/
 !deploy/env/
 deploy/env/*
 !deploy/env/*.example
+*.env
+!deploy/env/production/
+deploy/env/production/*
+!deploy/env/production/frontend.env.example
+!deploy/env/production/metaweave.env.example
+!deploy/env/production/nl2sql.env.example
+!deploy/env/production/overrides/
+deploy/env/production/overrides/*
+!deploy/env/production/overrides/metaweave.env.example
+!deploy/env/production/overrides/nl2sql.env.example

@@ -67,13 +67,13 @@ datefmt: "%Y-%m-%d %H:%M:%S"
 
 ### 1.4 容器日志级别与验收
 
-**调整容器日志级别。**在开发 `nl2sql/.env` 显式设置 `NL2SQL_LOG_LEVEL` 后，按 Doc 16 §3.1 发布，重建容器时载入新值。删除这一项后再发布，恢复 YAML 中的 `DEBUG`。[Doc 16](../../docs/16_后端环境配置随发布同步设计.md)
+**调整容器日志级别。**在生产基础文件 `deploy/env/production/nl2sql.env`（`$INSIGHTWEAVE_PROD_CONFIG_ROOT/nl2sql.env`，doc 18 起发布不再读取开发 `nl2sql/.env`）显式设置 `NL2SQL_LOG_LEVEL` 后，按 Doc 16 §3.1 发布，重建容器时载入新值。删除这一项后再发布，恢复 YAML 中的 `DEBUG`。本地手工开发调试则在 `nl2sql/.env` 设置。[Doc 16](../../docs/16_后端环境配置随发布同步设计.md) · [Doc 18](../../docs/18_开发环境与Compose生产配置隔离方案.md)
 
-**INFO 模式验收。**在开发 `nl2sql/.env` 显式设置 `NL2SQL_LOG_LEVEL=INFO` 后发布，核对新容器内的变量值及业务 Logger、文件 Handler 的有效级别。复用**包含 Doc 22 改动的新容器**中已实际触发工具的问数，或用该容器中的第一条实际工具问数补验。在 `/app/nl2sql/logs/nl2sql.log` 按 `request_id` 核对工具 started、对应终态、`elapsed_ms` 和毫秒时间戳，并确认 INFO 记录只有摘要。
+**INFO 模式验收。**在生产 `nl2sql.env` 显式设置 `NL2SQL_LOG_LEVEL=INFO` 后发布，核对新容器内的变量值及业务 Logger、文件 Handler 的有效级别。复用**包含 Doc 22 改动的新容器**中已实际触发工具的问数，或用该容器中的第一条实际工具问数补验。在 `/app/nl2sql/logs/nl2sql.log` 按 `request_id` 核对工具 started、对应终态、`elapsed_ms` 和毫秒时间戳，并确认 INFO 记录只有摘要。
 
 **DEBUG 模式验收。**先核对业务 Logger 和文件 Handler 的有效级别是 `DEBUG`。排障时从原入口复现一次，按同一 `request_id` 和同一工具调用核对 `TOOL_INPUT` 及 `TOOL_OUTPUT`，工具抛异常时核对 `failed` 和对应的 DEBUG 堆栈。DEBUG 详情在 `nl2sql.log` 中查看。
 
-**排障后恢复。**如果为排障改过环境变量，在开发 `nl2sql/.env` 恢复先前的显式设置或删除临时覆盖，按 Doc 16 §3.1 发布后核对新容器的有效级别。恢复到 `INFO` 必须显式设置 `NL2SQL_LOG_LEVEL=INFO`。
+**排障后恢复。**如果为排障改过环境变量，在生产 `nl2sql.env` 恢复先前的显式设置或删除临时覆盖，按 Doc 16 §3.1 发布后核对新容器的有效级别。恢复到 `INFO` 必须显式设置 `NL2SQL_LOG_LEVEL=INFO`。
 
 ## 2. 修改范围
 
