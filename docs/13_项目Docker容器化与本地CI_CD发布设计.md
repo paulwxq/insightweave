@@ -140,7 +140,7 @@ PostgreSQL 的宿主端口固定为 6432，容器内部仍为 5432。部署环�
 
 当前两个前端 API 地址配置只接受完整 origin，不接受 `/api` 相对路径。本次不重写客户端配置机制。
 
-构建前端时，`ci.sh` 从开发工作区的 `frontend/.env.docker.local` 读取 `VITE_API_BASE_URL` 和 `VITE_NL2SQL_API_BASE_URL`。本机发布可将两个地址都设为 `http://127.0.0.1:18080`。Nginx 按以下规则转发。
+构建前端时，`ci.sh` 在离线测试前从 `INSIGHTWEAVE_PROD_CONFIG_ROOT` 下的 `frontend.env` 读取 `VITE_API_BASE_URL` 和 `VITE_NL2SQL_API_BASE_URL` 并用 `validateApiBaseUrl` 校验（[doc 18](18_开发环境与Compose生产配置隔离方案.md)；本机生产目录为 `/opt/projects/insightweave/deploy/env/production`，不再读 `frontend/.env.docker.local`）。本机发布可将两个地址都设为 `http://127.0.0.1:18080`。Nginx 按以下规则转发。
 
 | 请求路径 | 目标 | 注意事项 |
 | --- | --- | --- |
@@ -233,7 +233,7 @@ Runner 必须在注册、启动**之前**设置这些标准代理变量；不能
 - `metaweave/Dockerfile`：Python 3.12、uv 固定版本；按 `uv.lock` 安装运行依赖及 `platform` extra。保留 `/app/metaweave` 源码、配置、SQL、脚本及项目根定位文件；工作目录为 `/app/metaweave`。
 - `nl2sql/Dockerfile`：Python 3.12、uv 固定版本；按本模块 `uv.lock` 安装运行依赖。保留 `/app/nl2sql/src`、提示词、Skill、embedding release 配置和项目文件；工作目录为 `/app/nl2sql`。
 - 两个后端使用独立 Linux 虚拟环境，不能复制宿主 `.venv`。保持现有源码路径和安装方式，使 `__file__`、`get_project_root()` 能正确定位配置；不同时做包结构改造。部署支持模块复制到 `/app/deploy/runtime/`，契约文件复制到 `/app/deploy/contract.json`，容器 `PYTHONPATH` 包含 `/app`；两个 API 仅在部署开关启用时加载它，默认开发启动不依赖额外路径。
-- 构建 context 为仓库根目录，由根 `.dockerignore` 排除 `.git`、`.env*` 实值、`.venv*`、`node_modules`、日志和运行产物；保留安全模板及受 Git 跟踪的必要配置模板。
+- 构建 context 为仓库根目录（正式构建由 Git 归档导出），由根 `.dockerignore` 排除 `.git`、`**/*.env`、`**/.env*` 实值、`deploy/env/production/`、`.venv*`、`node_modules`、日志和运行产物；保留安全模板及受 Git 跟踪的必要配置模板。
 
 完整镜像首次构建前，先完成 §10 的任务 2A：真实的部署运行时代码、API 接线、初始化/冒烟脚本及契约文件必须已存在。两个后端显式复制 `deploy/runtime/`、`deploy/contract.json`、`deploy/scripts/init_platform.py` 和 `deploy/scripts/smoke.py`；其中 `smoke.py --scope infra` 要在容器内执行，也不能留到镜像构建之后才实现。`ci.sh`、`deploy.sh` 留在本机 Runner 执行，不作为镜像运行依赖；不复制整个 deploy 目录掩盖文件依赖。
 
@@ -248,7 +248,7 @@ NL2SQL：uvicorn src.api.main:app --host 0.0.0.0 --port 8008 --timeout-graceful-
 
 ### 5.2 本机配置
 
-部署目录保存两个后端的独立环境文件和一份部署配置，实值不入库。自 [doc 16](16_后端环境配置随发布同步设计.md) 起，两个后端的运行环境文件不再手工填写：每次发布由 `deploy/scripts/prepare_app_env.py` 从开发工作区的 `metaweave/.env`、`nl2sql/.env` 叠加 Docker 覆盖文件（`config/overrides/`）生成；`deploy/env/metaweave.env.example`、`nl2sql.env.example` 是覆盖文件的模板，只列 Docker 部署专用的变量。本节下列的连接、凭据与浏览器访问要求不变，其中属于 Docker 部署专用的变量（平台库与持久化库连接、容器内 Neo4j 与 Milvus 连接、CORS 与 Host、`SOURCE_CREDENTIAL_KEY`、部署控制）写在覆盖文件里，其余来自开发 `.env`。重点配置：
+部署目录保存两个后端的独立运行环境文件和一份部署配置，实值不入库。自 [doc 16](16_后端环境配置随发布同步设计.md) 起，两个后端的运行环境文件不再手工填写；自 [doc 18](18_开发环境与Compose生产配置隔离方案.md) 起，每次发布由 `deploy/scripts/prepare_app_env.py --production-root "$INSIGHTWEAVE_PROD_CONFIG_ROOT"` 从生产配置目录的 `metaweave.env`、`nl2sql.env` 叠加 `overrides/` 下同名优先的 Docker 覆盖文件生成，不从开发工作区 `.env` 或 runtime 的旧 `config/overrides/` 读取。覆盖文件模板为 `deploy/env/production/overrides/metaweave.env.example`、`nl2sql.env.example`（只列 Docker 部署专用变量），基础模板为同目录上一级的 `metaweave.env.example`、`nl2sql.env.example`。本节下列的连接、凭据与浏览器访问要求不变，其中属于 Docker 部署专用的变量（平台库与持久化库连接、容器内 Neo4j 与 Milvus 连接、CORS 与 Host、`SOURCE_CREDENTIAL_KEY`、部署控制）写在覆盖文件里，其余来自生产基础文件。重点配置：
 
 - `PLATFORM_DB_*` 与 `LANGGRAPH_DB_*` 正确指向同一 PG 容器中的不同逻辑库。
 - 两个后端使用相同的 `SOURCE_CREDENTIAL_KEY`，该密钥在容器替换后保留，不每次生成。
@@ -414,7 +414,7 @@ PG 官方镜像的入口初始化脚本只在空数据目录运行，后续表�
 - NL2SQL 受维护离线清单至少包含 `src/tests/db_deepagent`、`src/tests/unit/api`、`src/tests/unit/services`、`tests/unit/db_deepagent/test_independent_summarizer.py`，不传 `--run-db`、`--run-llm`。在 `ci.sh` 显式列出路径，并将已知历史套件排除原因写入 README；这些目录的存在已核实，新增范围是否全绿仍需实际执行，不虚报通过。
 - **额外显式执行 `deploy/tests/` 公共离线套件**，它不在两个后端现有 pytest 默认收集目录内，不能因后端套件全绿就跳过部署测试。公共套件在 NL2SQL 测试环境运行并配置仓库根导入路径；两个 API 的实际接线回归分别放入其所属后端的受维护套件，不在一个测试进程中混装两套项目依赖。Docker/外部数据库边界用替身，真实联调不混入默认离线 CI。
 - 前端按锁文件 `npm ci`，执行全部现有 `.test.cjs` 和 `.test.ts` 测试、类型检查；使用 Node 22.18 及以上的 22.x，按 [doc 13.1 §6.1](13.1_镜像与依赖安装明细.md) 的 NUL 分隔枚举命令执行 `node --test`。该版本范围默认支持类型剥离，无需强制添加实验参数；当前没有 `npm test` 脚本，`ci.sh` 直接使用已验证命令，拒绝空测试清单并记录 Node 版本。
-- 正式前端产物由 Dockerfile 构建。源码和依赖取自固定提交，两个 API origin 由 `ci.sh` 读取开发工作区的构建配置后显式传入。
+- 正式前端产物由 Dockerfile 构建。源码和依赖取自固定提交，两个 API origin 由 `ci.sh` 从生产配置目录的 `frontend.env` 读取并校验后显式传入。
 - 失败即停止，不能为通过流水线删除失败用例；网络下载可有限重试，业务测试失败不盲目重试。
 - 手动构建同样要求可追溯：`ci.sh` 默认拒绝 tracked 修改、暂存修改及未跟踪源码，不提供跳过开关。先用 `git ls-files --others --exclude-standard` 检查，再从指定 SHA 的干净独立 checkout 构建；构建上下文以该提交的受跟踪文件为准，不吸入本地被忽略的 `.env` 等文件。
 - 三个应用镜像替换前检查静态文件、代理配置、Python 导入、必需配置/Skill 路径、配置解析、启动入口和本机环回健康请求。临时预检容器使用候选应用镜像、无宿主端口、无现有数据卷及外网连接；MetaWeave 的启动恢复扫描在此步骤关闭。它能发现打包/入口错误，不能代替真实数据库联调；不建设并行候选集群。
@@ -549,8 +549,9 @@ docker compose --project-name "$compose_project" --env-file "$deploy_env" \
 | `deploy/milvus/user.yaml` | 新增 | 任务 1 固化版本对应的 RocksMQ 与本地存储覆盖配置 |
 | `deploy/postgres/01-create-databases.sh` | 新增 | 任务 2A 创建，2B 接线；自包含 psql 调用，兼容官方入口 source/直接执行与 bootstrap 独立 Bash 重入，仅补目标缺失库 |
 | `deploy/env/deploy.env.example` | 新增 | Compose 插值、入口、镜像版本、CI Python 和可选 WSL/构建代理输入；机器相关值由本机配置提供 |
-| `deploy/env/metaweave.env.example` | 新增 | MetaWeave 运行环境模板，显式 `PLATFORM_CORS_ORIGINS=http://localhost:18080,http://127.0.0.1:18080` |
-| `deploy/env/nl2sql.env.example` | 新增 | 平台登记库与持久化库、相同解密密钥，显式 `NL2SQL_CORS_ORIGINS=http://localhost:18080,http://127.0.0.1:18080` 和 `NL2SQL_ALLOWED_HOSTS=localhost,127.0.0.1` |
+| `deploy/env/production/metaweave.env.example` | 新增（doc 18 调整位置） | MetaWeave 生产基础模板（占位值）；同目录另有 `frontend.env.example`（两个 VITE 地址）和 `nl2sql.env.example`（NL2SQL 生产基础模板） |
+| `deploy/env/production/overrides/metaweave.env.example` | 新增（doc 18 移入） | MetaWeave Docker 覆盖模板，显式 `PLATFORM_CORS_ORIGINS=http://localhost:18080,http://127.0.0.1:18080` |
+| `deploy/env/production/overrides/nl2sql.env.example` | 新增（doc 18 移入） | 平台登记库与持久化库、相同解密密钥，显式 `NL2SQL_CORS_ORIGINS=http://localhost:18080,http://127.0.0.1:18080` 和 `NL2SQL_ALLOWED_HOSTS=localhost,127.0.0.1` |
 | `deploy/scripts/ci.sh` | 新增 | 干净源码检查、独立依赖环境、显式离线套件、三个镜像构建与候选镜像预检、输出候选清单 |
 | `deploy/scripts/deploy.sh` | 新增 | bootstrap 的离线 APOC 准备/核验、重试/发布/恢复的统一排空、仅 current/previous 回退、前端保留时 reload、冒烟与原子状态 |
 | `deploy/scripts/init_platform.py` | 新增 | 任务 2A 实现；封装现有建表/建库入口及对象检查，在后端容器内运行；任务 3 做真实初始化验证 |
@@ -572,7 +573,7 @@ docker compose --project-name "$compose_project" --env-file "$deploy_env" \
 
 | 接口 | 输入、行为和输出 |
 | --- | --- |
-| `ci.sh <release_id> --base-release <current>` | 核对干净源码 SHA、工具和网络，离线测试、构建和候选预检；全部成功才写候选清单；失败非零退出。doc 17 起日常发布必须带现场的 current 作基线，在测试和构建前核对它，并按构建输入摘要只构建有变化的应用；首次安装用 `ci.sh <release_id> --bootstrap` 构建三个应用 |
+| `ci.sh <release_id> --base-release <current>` | 核对干净源码 SHA、工具和网络，先读取并校验 `INSIGHTWEAVE_PROD_CONFIG_ROOT/frontend.env`（doc 18），再执行离线测试、构建和候选预检；全部成功才写候选清单；失败非零退出。doc 17 起日常发布必须带现场的 current 作基线，在测试和构建前核对它，并按构建输入摘要只构建有变化的应用；首次安装用 `ci.sh <release_id> --bootstrap` 构建三个应用 |
 | `deploy.sh bootstrap <release_id>` | 无成功 current 时初始化/重试，按 §6 检查实际运行容器并在变更前排空；ready 同版本仅核验；非 ready 且已有 current 提示 rollback |
 | `deploy.sh release <release_id>` | 只接受 ready 且无维护标记；同版本仅核验且保留 previous，不同版本才更新引用；失败按 §7.4 恢复。Doc 17.1 按镜像、后端 env、七个服务的 Compose 与挂载文件差异选择容器，都不变时不进入维护，只读验收后登记新版本 |
 | `deploy.sh rollback <release_id>` | 目标必须属于 current/previous，再检查快照/镜像/契约；ready 同版本现场一致则仅核验，否则按差异或 `started_services` 实际恢复；存在切换记录时先恢复 current，不开放任意历史回退 |

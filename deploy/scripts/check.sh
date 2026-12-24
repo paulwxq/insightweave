@@ -21,6 +21,41 @@ if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
 fi
 log "干净源码：$(git rev-parse HEAD)"
 
+check_tracked_env_files() {  # 已跟踪路径防呆：忽略规则挡不住 git add -f，提交后必须在 CI 拒绝（doc 18 §4）
+  local tracked_tmp path name
+  # git ls-files 默认给非 ASCII、引号等路径加引号转义；用 -z 写临时文件按 NUL 逐条读，避开命令替换吞 NUL
+  tracked_tmp="$(mktemp "${TMPDIR:-/tmp}/iw-tracked-env.XXXXXX")" || die "无法创建临时文件列表"
+  trap "rm -f -- '$tracked_tmp'" EXIT
+  git ls-files -z > "$tracked_tmp" || die "无法读取 Git 已跟踪文件列表"
+  while IFS= read -r -d '' path; do
+    [ -n "$path" ] || continue
+    case "$path" in
+      deploy/env/production/*)
+        case "$path" in
+          deploy/env/production/frontend.env.example|\
+          deploy/env/production/metaweave.env.example|\
+          deploy/env/production/nl2sql.env.example|\
+          deploy/env/production/overrides/metaweave.env.example|\
+          deploy/env/production/overrides/nl2sql.env.example) ;;
+          *) die "deploy/env/production/ 下只允许跟踪五个 .env.example 模板：$path" ;;
+        esac
+        ;;
+    esac
+    name="${path##*/}"
+    case "$name" in
+      .env|.env.*|*.env)
+        case "$name" in
+          .env.example|.env.template) ;;
+          *) die "禁止提交环境实值文件：$path" ;;
+        esac
+        ;;
+    esac
+  done < "$tracked_tmp"
+  rm -f -- "$tracked_tmp"
+  trap - EXIT
+}
+check_tracked_env_files
+
 NL="$REPO_ROOT/nl2sql"; MW="$REPO_ROOT/metaweave"; FE="$REPO_ROOT/frontend"
 
 # 代理只服务于依赖安装：本地 Runner 经 WSL 代理，云端不配置时为空；不是业务配置。

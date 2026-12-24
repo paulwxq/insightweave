@@ -18,3 +18,5 @@ nl2sql/var/
 **/.env
 **/.env.*
 !**/.env.example
+**/*.env
+deploy/env/production/

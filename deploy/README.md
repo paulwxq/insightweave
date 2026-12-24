@@ -3,6 +3,7 @@
 > 对应设计：[doc 13](../docs/13_项目Docker容器化与本地CI_CD发布设计.md) / [doc 13.1](../docs/13.1_镜像与依赖安装明细.md)；发布入口与自动联动见 [doc 15](../docs/15_公开项目与私有部署仓库联动及CI_CD改造方案.md)。
 > 首次实施：2026-11-17，六项任务已完成；发布入口按 doc 15 改造，旧入口 `local-release.yml` 已于 2026-11-24 停用并删除。
 > 构建缓存与按服务发布见 [doc 17](../docs/17_容器构建缓存与按服务发布设计.md)：依赖层独立于源码，按构建输入摘要决定构建范围，按镜像与配置变化决定替换范围（见下文「构建范围与替换范围」）。
+> 配置来源按 [doc 18](../docs/18_开发环境与Compose生产配置隔离方案.md) 改为生产目录 `deploy/env/production/` 的五份文件。真机完成迁移、权限、Runner `.env` 和重启（阶段 5）之前，现场若仍运行旧版公开或控制提交，发布仍读取旧开发路径；两仓合并到远端 `main` 与真机切换须协调执行，避免新旧入口混用。
 
 ## 架构概览
 
@@ -45,7 +46,6 @@ PR 合并到公开仓 paulwxq/insightweave 的 main
 ├── config/
 │   ├── metaweave.env        # MetaWeave 运行环境（含 LLM key、业务库连接）；由发布程序生成，不手工编辑
 │   ├── nl2sql.env           # NL2SQL 运行环境（同上 + LangGraph 持久化）；由发布程序生成，不手工编辑
-│   ├── overrides/           # Docker 专用覆盖（metaweave.env、nl2sql.env），由维护者填写（doc 16 §2）
 │   └── .pending/<release_id>/   # 本次发布的候选配置与正式配置备份；发布结束后清理
 ├── control/                 # 维护标记（发布期间自动创建/移除）
 ├── state/deployment.json    # 当前/上一版本引用与 phase
@@ -53,7 +53,17 @@ PR 合并到公开仓 paulwxq/insightweave 的 main
 └── logs/                    # 部署日志（保留最近 20 次）
 ```
 
-**所有含密钥的文件权限 0600、属主 iw-runner，不入 Git、不进镜像。** 两份运行环境 env 自 [doc 16](../docs/16_后端环境配置随发布同步设计.md) 起由每次发布生成：私有入口在构建前运行 `deploy/scripts/prepare_app_env.py`，读取开发工作区的 `metaweave/.env`、`nl2sql/.env`，叠加 `config/overrides/` 里同名优先的变量，写成本次 `release_id` 的候选配置；Compose 用 `format: raw` 读取，值里的 `$`、引号和反斜杠原样进容器。模板是 `deploy/env/metaweave.env.example`、`deploy/env/nl2sql.env.example`（只列 Docker 专用变量，复制到 `config/overrides/` 后填实值）。`deploy.sh` 始终把运行目录下的 `config/metaweave.env`、`config/nl2sql.env` 当作正式配置：排空、恢复时的 Compose 调用，以及这两份文件的比对、更新和恢复用的是同一组路径，不取 `deploy.env` 里 `METAWEAVE_ENV_FILE`、`NL2SQL_ENV_FILE` 的值。这两项仍须保留并指向同一组文件，供手工执行 Compose 命令时使用。
+运行目录 `config/` 下的候选与正式 env 权限为 `0600`、属主 `iw-runner`，不入 Git、不进镜像。两份运行环境 env 自 [doc 16](../docs/16_后端环境配置随发布同步设计.md) 起由每次发布生成；自 [doc 18](../docs/18_开发环境与Compose生产配置隔离方案.md)（阶段 1–4 代码）起，`prepare_app_env.py` 改为读取生产配置目录的五份生产输入文件中的四份后端文件：
+
+```
+/opt/projects/insightweave/deploy/env/production/   ← INSIGHTWEAVE_PROD_CONFIG_ROOT（绝对路径）
+├── frontend.env               # 前端镜像构建用的两个 VITE_* 地址
+├── metaweave.env              # MetaWeave 生产基础配置
+├── nl2sql.env                 # NL2SQL 生产基础配置
+└── overrides/                 # Docker 专用覆盖：metaweave.env、nl2sql.env（同名键优先）
+```
+
+私有入口在构建前运行 `prepare_app_env.py --production-root "$INSIGHTWEAVE_PROD_CONFIG_ROOT"`，分别把生产基础文件与 `overrides/` 下同名覆盖文件合并（覆盖优先），写成本次 `release_id` 的候选配置；前端地址由 `ci.sh` 从同一生产目录的 `frontend.env` 读取。Compose 用 `format: raw` 读取正式/候选文件，值里的 `$`、引号和反斜杠原样进容器。五份实值模板为 `deploy/env/production/frontend.env.example`、`metaweave.env.example`、`nl2sql.env.example` 和 `deploy/env/production/overrides/metaweave.env.example`、`nl2sql.env.example`；实值文件统一设为 `paul:iw-runner`、`0640`（目录 `0755`），并对每个文件以 `sudo -u iw-runner test -r` 核对可读。代码不再读取开发 `.env`、`frontend/.env.docker.local` 或 `runtime/config/overrides/`；路径无效、文件缺失或解析失败时在构建前停止。`deploy.sh` 始终把运行目录下的 `config/metaweave.env`、`config/nl2sql.env` 当作正式配置：排空、恢复时的 Compose 调用，以及这两份文件的比对、更新和恢复用的是同一组路径，不取 `deploy.env` 里 `METAWEAVE_ENV_FILE`、`NL2SQL_ENV_FILE` 的值。这两项仍须保留并指向同一组文件，供手工执行 Compose 命令时使用。回退继续使用 runtime 当前正式配置，不改写项目内的五份生产源文件。
 
 ### 发布快照与旧格式过渡
 
@@ -111,6 +121,7 @@ doc 16 起 `release` 必须带本次发布的候选配置（`CANDIDATE_APP_CONFI
 
 有容器需要替换时，仍按现有流程进入维护并排空两个后端，只对 `replace` 集合执行 `up -d --no-deps --no-build --pull never --force-recreate`。先逐个重建选中的 PostgreSQL、Milvus、Neo4j，按 Compose 与旧容器的较大值设置停止超时，健康后等待实测秒数并做独立 infra 与保留消费者首次读取；再重建后端和 Attu，最后处理前端。每批 `up` 前原子并入 `started_services`。两个后端的配置都没有变化时不改写正式文件。非空的替换集合成功后，原 `current` 成为 `previous`。切换失败按 `started_services` 和数据库全部直接消费者恢复，正常手动回退按两个快照的差异选择服务。发布日志记录构建、复用、保留、联动或替换的结果及原因，配置差异只记变量名和文件路径。依赖读取不经过前端：数据库重建后前端可能还没替换或补启动，请求在消费者自己的容器里发出（后端用镜像内的 curl，Attu 用镜像内的 Node）。本次重建的 NL2SQL 直接在它的新容器里用已有的检查器核对目标库，不看登记数据。保留的 NL2SQL 只能经它自己的 readiness 证明读取：进入维护前先探测一次，旧进程现在读得到两个知识库才保留，否则改为联动重建——新栈没有登记数据源、源停用或只有失败的发布都是正常状态，不要求先发布数据。
 
+
 ### APOC 文件校验（问题 7，已修正）
 
 插件准备及同版本 bootstrap 的只读核验已接入；实施细节、修改文件及测试范围见 [doc 13.1 §2.2](../docs/13.1_镜像与依赖安装明细.md#22-apoc-离线准备首次启动与重启)。
@@ -164,7 +175,7 @@ git push -u origin <分支>         # 开 PR；云端 CI 通过后合并，无�
 
 **暂停自动发布**（维护或回退之前）：`gh workflow disable notify-deploy.yml --repo paulwxq/insightweave`，读回 `state` 为 `disabled_manually`。停用不取消已经在运行的部署，要等它正常收尾。维护结束并确认后，用 `gh workflow enable notify-deploy.yml --repo paulwxq/insightweave` 恢复。完整程序见 doc 15 §8.3、§8.5。
 
-**只改配置时的发布**（[doc 16](../docs/16_后端环境配置随发布同步设计.md) §3.1）：改了开发 `metaweave/.env`、`nl2sql/.env` 或 `config/overrides/` 之后，没有代码改动可以合并，须经维护者授权重跑一次私有部署。前提与重试相同：来源 CI 对当前 `main` 的最新 attempt 已成功，选定的私有运行已结束、绑定这个 attempt、使用实现 doc 16 的控制提交，本机现场是 `ready` 且没有未决发布。命令是上表第一行 `gh run rerun <私有运行ID> --repo paulwxq/insightweave-deploy`：完整重跑产生新的 attempt 和新的 `release_id`，重新读取当时的两份开发 `.env`，照常排空、重建和冒烟。没有新的代码改动时这次发布部署的仍是同一份源码；doc 17 起构建输入没有变化就不构建镜像，只替换配置有变化的后端容器（改的是前端两个地址时，只重建前端镜像和容器）。
+**只改配置时的发布**（[doc 16](../docs/16_后端环境配置随发布同步设计.md) §3.1、doc 18 §3）：改了生产目录的五份文件之一（前端改 `frontend.env`、后端应用变量改 `metaweave.env`/`nl2sql.env`、Docker 专用变量改 `overrides/` 下对应文件）之后，没有代码改动可以合并，须经维护者授权重跑一次私有部署。前提与重试相同：来源 CI 对当前 `main` 的最新 attempt 已成功，选定的私有运行已结束、绑定这个 attempt、使用实现 doc 18 的新入口控制提交与对应公开源码提交，本机现场是 `ready` 且没有未决发布。命令是上表第一行 `gh run rerun <私有运行ID> --repo paulwxq/insightweave-deploy`：完整重跑产生新的 attempt 和新的 `release_id`，重新读取当时的五份生产文件，照常排空、替换和冒烟。仅修改生产文件不会触发部署，下一次自动发布或经授权的完整重跑才会重新读取。没有新的代码改动时这次发布部署的仍是同一份源码；doc 17 起构建输入没有变化就不构建镜像，只替换配置有变化的后端容器（改的是前端两个地址时，只重建前端镜像和容器）。
 
 **发布在更新正式配置时被打断**（doc 16 §3.3）：`deployment.json` 里会留下 `pending_config_release_id`，现场处于 `deploying` 或 `recovery_required`。处理方式与其它非 ready 现场相同：核实后执行 `deploy.sh rollback <current>`；它先从登记的备份（`config/.pending/<那个 release_id>/previous/`）恢复两份正式 env，再恢复当前版本，成功后清除这个字段并清理备份。不要手工删除被引用的 `.pending/` 目录。
 
@@ -227,22 +238,52 @@ sudo -u iw-runner env DEPLOY_ROOT="$D" ENV_FILE="$D/deploy.env" \
   bash "$OPS_SOURCE/deploy/scripts/deploy.sh" rollback "$TARGET_RELEASE_ID"   # 回退（仅 current/previous）
 ```
 
-手动发布（[doc 16](../docs/16_后端环境配置随发布同步设计.md) 起）先暂停自动发布，把运维检出固定到**要发布的版本**（须是已实现 doc 16 和 doc 17 的提交），再依次做三步。`OPS_SOURCE`、`D` 沿用上面的取值。生成候选配置的解释器须已装 `python-dotenv==1.2.4`（准备方法见私有部署仓 README 的 Runner 一节）：
+手动发布（[doc 16](../docs/16_后端环境配置随发布同步设计.md) 起、doc 18 §3/§5 更新入口参数）先暂停自动发布，把运维检出固定到**要发布的版本**（须是已实现 doc 18 生产配置入口的提交），再依次做三步。`OPS_SOURCE`、`D` 沿用上面的取值。生成候选配置和读取前端地址的解释器须已装 `python-dotenv==1.2.4`（准备方法见私有部署仓 README 的 Runner 一节）。先在调用方 shell 导出生产配置目录；① 用 `"$OPS_PYTHON"` 直接作为解释器运行 `prepare_app_env.py`，在 `sudo -u iw-runner env` 中显式传入 `INSIGHTWEAVE_PROD_CONFIG_ROOT`；② 运行 `ci.sh` 时，在 `sudo -u iw-runner env` 参数中同时显式传入 `INSIGHTWEAVE_PROD_CONFIG_ROOT` 和 `INSIGHTWEAVE_ENV_SYNC_PYTHON`（后者供 `ci.sh` 读取前端配置）：
 
 ```bash
+set -euo pipefail
+export INSIGHTWEAVE_PROD_CONFIG_ROOT=/opt/projects/insightweave/deploy/env/production
 RELEASE_ID=<新的发布 ID；唯一，只含字母、数字、_ . ->
 OPS_PYTHON=<装有 python-dotenv==1.2.4 的解释器绝对路径>   # 本机可用 /home/iw-runner/.venv-smoke/bin/python
 CANDIDATE_DIR="$D/config/.pending/$RELEASE_ID"
 CANDIDATE_MANIFEST="$OPS_SOURCE/deploy/candidate-$RELEASE_ID.json"
 
-# ① 生成候选配置：开发 .env 叠加 Docker 覆盖文件，写入本次发布的候选目录
+# ① 生成候选配置：生产基础 .env 叠加生产 overrides 同名覆盖文件，写入本次发布的候选目录
 sudo -u iw-runner env DEPLOY_ROOT="$D" \
+  INSIGHTWEAVE_PROD_CONFIG_ROOT="$INSIGHTWEAVE_PROD_CONFIG_ROOT" \
   "$OPS_PYTHON" "$OPS_SOURCE/deploy/scripts/prepare_app_env.py" \
-  --dev-root <开发工作区绝对路径；本机为 /opt/projects/insightweave> --deploy-root "$D" \
+  --production-root "$INSIGHTWEAVE_PROD_CONFIG_ROOT" --deploy-root "$D" \
   --release-id "$RELEASE_ID"
 ```
 
-② 在同一检出按运维 README 的手动构建步骤运行 `ci.sh "$RELEASE_ID" --base-release <现场 current 的 release_id>`（基线核对、离线检查、构建计划、按服务构建、候选预检），并把环境变量 `MANIFEST_OUT` 设为 `$CANDIDATE_MANIFEST`，写出本次发布的候选清单。构建范围按各应用的构建输入摘要与 `current` 比较（doc 17），手动发布与自动发布共用同一套检查。
+② 在同一检出运行 `ci.sh "$RELEASE_ID" --base-release <现场 current 的 release_id>`（基线核对、前端生产地址校验、离线检查、构建计划、按服务构建、候选预检），并把环境变量 `MANIFEST_OUT` 设为 `$CANDIDATE_MANIFEST`，写出本次发布的候选清单。`ci.sh` 用 `INSIGHTWEAVE_ENV_SYNC_PYTHON` 读取 `frontend.env`、用 `INSIGHTWEAVE_CI_PYTHON` 运行离线套件与构建输入工具；每次 `sudo -u iw-runner env` 都必须显式带上 `INSIGHTWEAVE_PROD_CONFIG_ROOT`、`INSIGHTWEAVE_ENV_SYNC_PYTHON` 和原有构建环境变量（PATH、代理、Node 22 等按运维 README 核对）：
+
+```bash
+set -euo pipefail
+CI_PYTHON=<已核验的 Python 3.12 绝对路径>   # 对应 INSIGHTWEAVE_CI_PYTHON，须对 iw-runner 可读可执行
+# 按现有运维约定取本机运维 README 登记的、已核实的 Runner PATH（对 iw-runner 可访问，含 Node 22、uv、git、docker）。
+# 不要传 paul 的 PATH（PATH="$PATH"）：paul 的 node 在 /home/paul/.nvm/... 下，而 /home/paul 为 0700，iw-runner 无法执行。
+RUNNER_PATH=<本机运维 README 记录的已核实 Runner PATH>
+case ":$RUNNER_PATH:" in *:/home/paul:*|*:/home/paul/*) printf 'Runner PATH 不得引用 /home/paul\n' >&2; exit 1 ;; esac
+# 逐个核对工具是否存在（sh 的 command -v 传多个参数时漏掉某一个也可能整体返回 0），缺任一工具或 node 不可执行即退出
+sudo -u iw-runner env PATH="$RUNNER_PATH" sh -eu -c '
+  for tool in node uv git docker; do
+    command -v "$tool" >/dev/null || { printf "Runner PATH 缺少工具：%s\n" "$tool" >&2; exit 1; }
+  done
+  node --version >/dev/null || exit 1
+'
+sudo -u iw-runner env DEPLOY_ROOT="$D" ENV_FILE="$D/deploy.env" \
+  INSIGHTWEAVE_PROD_CONFIG_ROOT="$INSIGHTWEAVE_PROD_CONFIG_ROOT" \
+  INSIGHTWEAVE_ENV_SYNC_PYTHON="$OPS_PYTHON" \
+  INSIGHTWEAVE_CI_PYTHON="$CI_PYTHON" \
+  MANIFEST_OUT="$CANDIDATE_MANIFEST" \
+  PATH="$RUNNER_PATH" \
+  bash "$OPS_SOURCE/deploy/scripts/ci.sh" "$RELEASE_ID" --base-release <现场 current 的 release_id>
+```
+
+上面①和②中的 `OPS_PYTHON`（本机默认 `/home/iw-runner/.venv-smoke/bin/python`）与 `CI_PYTHON` 都是在 `sudo -u iw-runner` 之下以 `iw-runner` 身份运行的，所以 `/home/iw-runner` 下的解释器对它们可用；这与下文 `paul` 直接运行迁移脚本的身份不同，不能混用。
+
+构建范围按各应用的构建输入摘要与 `current` 比较（doc 17），手动发布与自动发布共用同一套检查。
 
 ```bash
 # ③ 发布：把候选清单和候选配置目录一并传给 deploy.sh
@@ -254,6 +295,71 @@ sudo -u iw-runner env DEPLOY_ROOT="$D" ENV_FILE="$D/deploy.env" \
 ```
 
 `deploy.sh release` 不带 `CANDIDATE_APP_CONFIG_DIR` 会直接报错。完整命令和注意事项见 `/home/iw-runner/insightweave-ops/README.md` 与 doc 15 §8.4；首次启动开发栈（先生成两份正式 env，再 `bootstrap`）的步骤见 doc 16 §4.1。
+
+### 首次迁移后端生产配置（阶段 5，一次性，须授权）
+
+只在首次把旧 runtime 配置迁到 `deploy/env/production/` 时执行，日常发布不运行。本机目录与账号约束决定了各步身份：
+
+- `/home/iw-runner` 是 `iw-runner` 的 `0700` 目录，`paul` 不能直接读取 `$D/config/` 下的正式 env、旧 overrides，也不能执行 `/home/iw-runner/.venv-smoke/bin/python`。
+- 生产目录 `production/` 与 `overrides/` 属 `paul`、权限 `0755`，`iw-runner` 不能写入；用 `sudo -u iw-runner` 跑迁移会无法写入目标目录，用 root 跑工作区 Python 脚本又会把属主和字节码缓存写乱。因此迁移脚本本身由 **`paul` 身份**运行，`sudo` 只用于把四个源文件受限复制进 `paul` 的私有临时目录，以及最后按 §4 设置权限属组；不放宽生产目录权限。
+
+解释器用 `paul` 可访问的 `/opt/projects/insightweave/nl2sql/.venv/bin/python`（本机已核实装有 `python-dotenv==1.2.4`；不要用当前是 `1.2.1` 的 `metaweave/.venv`）。下面整段在 `paul` 的 Bash 中执行，先干跑确认零差异、再 `--apply` 独占创建目标文件，退出（含出错中断）时清理临时目录：
+
+```bash
+set -euo pipefail
+umask 077
+export INSIGHTWEAVE_PROD_CONFIG_ROOT=/opt/projects/insightweave/deploy/env/production
+D=/home/iw-runner/insightweave-runtime
+MIG=/opt/projects/insightweave/deploy/scripts/migrate_backend_env.py
+MIG_PYTHON=/opt/projects/insightweave/nl2sql/.venv/bin/python
+
+# 0. 核对 paul 可用解释器的 python-dotenv 版本；断言失败立即退出，不继续
+"$MIG_PYTHON" -B -c 'import importlib.metadata as m; assert m.version("python-dotenv") == "1.2.4"' \
+  || { printf '解释器 python-dotenv 不是 1.2.4，停止迁移\n' >&2; exit 1; }
+
+# 1. paul 在工作区外建 0700 临时目录，预先建好 0600 布局的 config/ 与 config/overrides/
+MIG_TMP=$(mktemp -d "${TMPDIR:-/tmp}/iw-backend-migrate.XXXXXX")
+chmod 0700 "$MIG_TMP"
+trap 'rm -rf -- "$MIG_TMP"' EXIT
+mkdir -p "$MIG_TMP/config/overrides"
+chmod 0700 "$MIG_TMP/config" "$MIG_TMP/config/overrides"
+
+# 2. 用 sudo install 把 runtime 四份输入复制成 paul:paul 0600 的副本（源文件只读不动，不把权限放宽）
+for svc in metaweave nl2sql; do
+  sudo install -m 0600 -o paul -g paul "$D/config/$svc.env" "$MIG_TMP/config/$svc.env"
+  sudo install -m 0600 -o paul -g paul "$D/config/overrides/$svc.env" "$MIG_TMP/config/overrides/$svc.env"
+done
+
+# 3. 对副本干跑（默认不写目标生产目录），核对输出「验证通过」后 --apply 安装到生产目录
+(cd "$MIG_TMP" && "$MIG_PYTHON" -B "$MIG" \
+  --deploy-root "$MIG_TMP" --production-root "$INSIGHTWEAVE_PROD_CONFIG_ROOT")
+# 此处人工核对上一步输出后再继续（自动命令流中也已验证零差异才写目标）：
+(cd "$MIG_TMP" && "$MIG_PYTHON" -B "$MIG" \
+  --deploy-root "$MIG_TMP" --production-root "$INSIGHTWEAVE_PROD_CONFIG_ROOT" --apply)
+
+# 4. 清理临时副本（退出 trap 也会兜底清理，双保险）
+rm -rf -- "$MIG_TMP"
+trap - EXIT
+```
+
+脚本读取临时副本 `config/<服务>.env`（raw 规则，按第一个 `=` 拆分）与副本 `config/overrides/<服务>.env`（复制到生产 `overrides/`），把正式配置中不属于 overrides 的键按 `\`→`\\`、`"`→`\"` 再包双引号写入基础文件（`$` 不插值）。写目标前先在独立临时目录用发布脚本的 `merge_service` + `write_candidate` 重合并，与副本旧正式 raw 逐键比对，**零差异才安装**；`--apply` 对四个目标文件用独占创建（不覆盖任何已有文件或符号链接），安装后再次复核，失败回滚本次新建文件。原 runtime 源文件保持原样，日志只报服务、变量名和差异类型，不输出值。
+
+四份安装文件初始为 `paul:paul` 0600。前端 `frontend.env` 由 `paul` 按 Doc 18 §5 步骤 2 把 `.env.docker.local` 的两个生产地址写入（该文件在工作区内，归并前已备份）。随后执行以下权限核对循环：在 `set -euo pipefail` 下三条命令逐行执行，任何一步失败都立即终止循环和脚本，不会继续处理后续文件或进入发布：
+
+```bash
+set -euo pipefail
+for f in "$INSIGHTWEAVE_PROD_CONFIG_ROOT/frontend.env" \
+         "$INSIGHTWEAVE_PROD_CONFIG_ROOT/metaweave.env" \
+         "$INSIGHTWEAVE_PROD_CONFIG_ROOT/nl2sql.env" \
+         "$INSIGHTWEAVE_PROD_CONFIG_ROOT/overrides/metaweave.env" \
+         "$INSIGHTWEAVE_PROD_CONFIG_ROOT/overrides/nl2sql.env"; do
+  sudo chown paul:iw-runner "$f"
+  chmod 0640 "$f"
+  sudo -u iw-runner test -r "$f"
+done
+```
+
+全部通过后核对 `iw-runner` 可读且五份文件权限均为 `0640`。本机运维说明 `/home/iw-runner/insightweave-ops/README.md` 不在两个仓库内，首次切换前还须同步其中：① 候选配置生成命令改为 `--production-root "$INSIGHTWEAVE_PROD_CONFIG_ROOT"`；② `ci.sh`（含 `ci.sh --bootstrap` 初始化构建）的 `sudo -u iw-runner env` 调用显式带上 `INSIGHTWEAVE_PROD_CONFIG_ROOT` 和 `INSIGHTWEAVE_ENV_SYNC_PYTHON`，并使用已核实的 `RUNNER_PATH`（而非 `paul` 的 PATH）；③ 生产五份文件的可读性与权限核对命令。此处只列待同步项，未修改该现场文件。
 
 ### 七个容器被删除后恢复当前版本
 
@@ -323,22 +429,24 @@ sudo -u iw-runner env DEPLOY_ROOT="$D" ENV_FILE="$D/deploy.env" \
 
 doc 16 起运行目录里的 `config/metaweave.env`、`config/nl2sql.env` 由发布程序生成，**不要手工编辑**（下一次发布会覆盖）。按变量归属改对应的位置：
 
+以下路径均在 `INSIGHTWEAVE_PROD_CONFIG_ROOT`（本机为 `/opt/projects/insightweave/deploy/env/production`）下：
+
 | 要改的变量 | 改哪里 |
 |---|---|
-| 应用变量：LLM 密钥与供应商配置、LangSmith、`NL2SQL_LOG_LEVEL`、默认的业务库连接 `DB_*` | 开发工作区的 `metaweave/.env`、`nl2sql/.env` |
-| 前端构建用的 `VITE_API_BASE_URL`、`VITE_NL2SQL_API_BASE_URL` | 开发工作区的 `frontend/.env.docker.local` |
-| Docker 专用变量：平台库与 LangGraph 持久化连接、容器内 Neo4j 与 Milvus 连接、CORS 与 Host、`SOURCE_CREDENTIAL_KEY`、`DEPLOY_CONTROL_ENABLED`、`DEPLOY_CONTROL_TOKEN` | `/home/iw-runner/insightweave-runtime/config/overrides/metaweave.env`、`nl2sql.env`（模板是 `deploy/env/*.env.example`） |
+| 应用变量：LLM 密钥与供应商配置、LangSmith、`NL2SQL_LOG_LEVEL`、默认的业务库连接 `DB_*` | `metaweave.env`、`nl2sql.env`（生产基础文件） |
+| 前端构建用的 `VITE_API_BASE_URL`、`VITE_NL2SQL_API_BASE_URL` | `frontend.env` |
+| Docker 专用变量：平台库与 LangGraph 持久化连接、容器内 Neo4j 与 Milvus 连接、CORS 与 Host、`SOURCE_CREDENTIAL_KEY`、`DEPLOY_CONTROL_ENABLED`、`DEPLOY_CONTROL_TOKEN` | `overrides/metaweave.env`、`overrides/nl2sql.env`（模板在对应目录的 `.env.example`） |
 
-两份开发 `.env` 须对 `iw-runner` 可读（`0640` 配合受控组，或只给 `iw-runner` 读权限的 ACL）。
+同一变量尽量只维护一处；若基础文件与 override 同名，以 `overrides/` 的值为准。五份实值文件须为 `paul:iw-runner`、`0640` 且对 `iw-runner` 可读（见上文「部署目录」的权限设置要求）。
 
-前端打包时，`ci.sh` 从 `INSIGHTWEAVE_DEV_PROJECT_ROOT/frontend/.env.docker.local` 读取以下两个地址。该文件也须对 `iw-runner` 可读。手动构建同样需要传入 `INSIGHTWEAVE_DEV_PROJECT_ROOT` 和 `INSIGHTWEAVE_ENV_SYNC_PYTHON`。
+前端打包时，`ci.sh` 在 `check.sh all` 之前从 `$INSIGHTWEAVE_PROD_CONFIG_ROOT/frontend.env` 读取以下两个地址（非空且经 `validateApiBaseUrl` 校验为规范 http/https origin），不读取 `frontend/.env.docker.local` 或 shell 环境变量。
 
 ```dotenv
 VITE_API_BASE_URL=http://127.0.0.1:18080
 VITE_NL2SQL_API_BASE_URL=http://127.0.0.1:18080
 ```
 
-两个值使用浏览器可访问的 Nginx 入口。发布脚本将地址作为构建参数传给 Docker，Vite 将值写入前端 JavaScript。env 文件留在开发工作区。本地 `npm run dev` 继续使用 Vite 的开发配置。以后改宿主机端口时，同时核对这两个地址、Compose 端口映射和后端 Origin 白名单，再构建并发布新镜像。
+两个值使用浏览器可访问的 Nginx 入口，不能包含密码或令牌。发布脚本将地址作为构建参数传给 Docker，Vite 将值写入前端 JavaScript。生产 env 文件留在宿主机生产目录，被 Git 与 Docker 构建上下文排除。本地 `npm run dev` 和 `npm run build` 使用 `frontend/.env`（开发配置），与发布互不影响。以后改宿主机端口时，同时核对这两个地址、Compose 端口映射和后端 Origin 白名单，再构建并发布新镜像。
 
 **生效方式**：后端容器必须真正重建才会读取新配置。经维护者授权，按上面"只改配置时的发布"对最新 main 完整发布一次：新发布生成新的 release_id，排空在途任务、重新创建配置有变化的后端容器（读取新配置），两阶段冒烟通过后标记就绪；构建输入没有变化时不构建镜像（doc 17）。它同时会发布最新 main 的代码；当前运行版本与 main 不同时，不会只为了改配置而升级代码。专门的配置重发入口（`reconfigure`）尚未实现。重新触发的方法见上面"追踪、重试与暂停"和 doc 15 §8.4、§8.5。
 
@@ -354,7 +462,7 @@ VITE_NL2SQL_API_BASE_URL=http://127.0.0.1:18080
 |---|---|
 | NL2SQL `.venv` | `src/tests/unit/api`、`src/tests/unit/services`、`src/tests/unit/utils`、`tests/unit/db_deepagent/test_independent_summarizer.py` |
 | NL2SQL `.venv`，独立 pytest 进程 | **`src/tests/db_deepagent`**，Agent 核心离线回归 |
-| NL2SQL `.venv` | 仓库根 `deploy/tests/` |
+| NL2SQL `.venv` | 仓库根 `deploy/tests/`（`TestCiSh` 用真实 Node 22 导入 `apiBaseUrl.ts` 校验生产前端地址；云端 `deploy_tests` job 已配 `setup-node` Node 22） |
 | MetaWeave `.venv` | `tests/unit`，排除项见下表 |
 | 前端 Node 22 | `src/` 下全部 `.test.cjs`、`.test.ts`，以及类型检查 |
 
@@ -371,12 +479,102 @@ CLI JSON 输出单测仍运行真实子进程，但对 doctor 的业务库/平�
 
 容器与本地运行使用同一份日志配置。未设置 `NL2SQL_LOG_LEVEL` 时，`nl2sql` 业务 logger 和 `nl2sql_file` 文件处理器使用 `DEBUG`，控制台处理器和 `nl2sql.api` 使用 `INFO`。[logging.yaml](../nl2sql/src/configs/logging.yaml)
 
-需要将业务日志调为 `INFO` 时，在开发工作区的 `nl2sql/.env` 显式设置 `NL2SQL_LOG_LEVEL=INFO`。删除这一项会恢复 YAML 中的 `DEBUG`。按本手册「修改配置」的流程完整发布，重建容器后配置生效。
+需要将业务日志调为 `INFO` 时，在生产基础文件 `deploy/env/production/nl2sql.env` 显式设置 `NL2SQL_LOG_LEVEL=INFO`（本地开发调试则在 `nl2sql/.env` 设置，互不影响）。删除这一项会恢复 YAML 中的 `DEBUG`。按本手册「修改配置」的流程完整发布，重建容器后配置生效。
 
 ## 已知边界（M-4 / M-7）
 
 - **M-4**：`init_platform.py nl2sql --mode initialize` 将连接错误也包装为 `DeployInitConflict`（exit 4），与结构冲突共用退出码。错误消息中已含"连接问题"提示，人工排查可区分；如需脚本自动分支，可按异常类型拆分。
 - **M-7**：MetaWeave 结构核验为"表名 + 列名 + 列类型 + 序列/视图/索引存在性"级别，不校验约束、默认值、列长度精度。首版可接受；如有需要可在 `verify_metaweave_objects` 中扩展。
+
+### 五份生产配置文件的单独备份与恢复（Doc 18 §4，不停服）
+
+清理或重建工作区、迁移或回退配置前，只需单独备份 `INSIGHTWEAVE_PROD_CONFIG_ROOT` 下的五份实值文件到工作区外的受限目录，保留 `overrides/` 相对路径。该操作只复制宿主机文本文件，**不停止任何服务、不进入维护、不动容器和数据卷，也不改 runtime 正式配置**。下文「手动备份与恢复（doc 13 §5.5）」的数据卷整套停服备份用于数据容灾，两者用途不同。
+
+由 `paul` 执行备份（目标目录必须尚不存在，备份文件为 `0600`、备份目录为 `0700`）：
+
+```bash
+set -euo pipefail
+umask 077
+P=/opt/projects/insightweave/deploy/env/production
+BACKUP_DIR=<工作区外的新备份目录绝对路径；须尚不存在>
+if [[ "$BACKUP_DIR" != /* ]]; then
+  printf 'BACKUP_DIR 必须是绝对路径\n' >&2
+  exit 1
+fi
+resolved_backup=$(realpath -m -- "$BACKUP_DIR")
+case "$resolved_backup" in
+  /opt/projects/insightweave|/opt/projects/insightweave/*)
+    printf 'BACKUP_DIR 不能位于项目工作区内：%s\n' "$resolved_backup" >&2
+    exit 1 ;;
+esac
+if [ -e "$BACKUP_DIR" ] || [ -L "$BACKUP_DIR" ]; then
+  printf 'BACKUP_DIR 已存在（含文件、目录或符号链接），拒绝写入：%s\n' "$BACKUP_DIR" >&2
+  exit 1
+fi
+if [ ! -d "$P" ]; then
+  printf '生产配置目录不存在：%s\n' "$P" >&2
+  exit 1
+fi
+for rel in frontend.env metaweave.env nl2sql.env overrides/metaweave.env overrides/nl2sql.env; do
+  if [ ! -f "$P/$rel" ] || [ ! -r "$P/$rel" ]; then
+    printf '缺少可读的源文件，未创建备份目录：%s\n' "$rel" >&2
+    exit 1
+  fi
+done
+mkdir -p -- "$BACKUP_DIR/overrides"
+chmod 0700 "$BACKUP_DIR" "$BACKUP_DIR/overrides"
+for rel in frontend.env metaweave.env nl2sql.env overrides/metaweave.env overrides/nl2sql.env; do
+  cp -- "$P/$rel" "$BACKUP_DIR/$rel"
+  chmod 0600 "$BACKUP_DIR/$rel"
+done
+```
+
+恢复由 `paul` 执行，默认恢复回生产目录（也可用 `RESTORE_TARGET_ROOT` 指向另一个已存在、可写的演练目录）。**恢复绝不覆盖已有实值**：先检查五个目标文件（含符号链接）全部不存在，再开始复制任何文件；复制后按 §4 恢复 `paul:iw-runner`、`0640` 并核对 `iw-runner` 可读，循环中任一步失败立即退出：
+
+```bash
+set -euo pipefail
+umask 077
+BACKUP_DIR=<刚才的备份目录绝对路径>
+: "${BACKUP_DIR:?先设置备份目录}"
+P="${RESTORE_TARGET_ROOT:-/opt/projects/insightweave/deploy/env/production}"
+if [[ "$BACKUP_DIR" != /* ]]; then
+  printf 'BACKUP_DIR 必须是绝对路径\n' >&2
+  exit 1
+fi
+if [ ! -d "$BACKUP_DIR" ] || [ -L "$BACKUP_DIR" ]; then
+  printf 'BACKUP_DIR 不是既有的普通目录：%s\n' "$BACKUP_DIR" >&2
+  exit 1
+fi
+for rel in frontend.env metaweave.env nl2sql.env overrides/metaweave.env overrides/nl2sql.env; do
+  if [ ! -f "$BACKUP_DIR/$rel" ] || [ ! -r "$BACKUP_DIR/$rel" ]; then
+    printf '备份缺少五份文件之一，未写入目标：%s\n' "$rel" >&2
+    exit 1
+  fi
+done
+if [[ "$P" != /* ]] || [ ! -d "$P" ]; then
+  printf '恢复目标必须是既有的绝对目录：%s\n' "$P" >&2
+  exit 1
+fi
+for rel in frontend.env metaweave.env nl2sql.env overrides/metaweave.env overrides/nl2sql.env; do
+  if [ -e "$P/$rel" ] || [ -L "$P/$rel" ]; then
+    printf '目标已存在，拒绝覆盖：%s\n' "$P/$rel" >&2
+    exit 1
+  fi
+done
+mkdir -p -- "$P/overrides"
+chmod 0755 "$P/overrides"
+for rel in frontend.env metaweave.env nl2sql.env overrides/metaweave.env overrides/nl2sql.env; do
+  cp -- "$BACKUP_DIR/$rel" "$P/$rel"
+done
+for f in "$P/frontend.env" "$P/metaweave.env" "$P/nl2sql.env" \
+         "$P/overrides/metaweave.env" "$P/overrides/nl2sql.env"; do
+  sudo chown paul:iw-runner "$f"
+  chmod 0640 "$f"
+  sudo -u iw-runner test -r "$f"
+done
+```
+
+若恢复时备份五份文件不齐、`BACKUP_DIR` 或目标 `P` 不是绝对路径/既有目录，或目标内已有同名文件或符号链接，脚本都会在写入任何文件前退出：确认无需保留旧值后由维护者人工备份移走，或换一个空目录恢复，不用强制覆盖。若复制中途因磁盘或权限错误中断，`set -e` 立即停止，未通过的权限核对不允许发布。恢复这五份源文件本身不触发部署，也不会立即改写 runtime 的正式 env；下一次自动发布或经授权的完整重跑才读取它们。
 
 ## 手动备份与恢复（doc 13 §5.5）
 

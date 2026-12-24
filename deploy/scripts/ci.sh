@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# ci.sh —— 本地 CI（doc 13 §7.2；任务 4；doc 17 §4.3）：干净源码 → 离线检查 → 构建计划 → 按服务构建 → 候选预检
+# ci.sh —— 本地 CI（doc 13 §7.2；任务 4；doc 17 §4.3；doc 18 §3）：
+# 基线核对 → 前端生产配置读取与校验 → 干净源码与离线检查 → 构建计划 → 按服务构建 → 候选预检
 # 用法：ci.sh <release_id> --base-release <current 的 release_id>   日常发布：以现场 current 为基线，
 #                                                                    只构建构建输入有变化的应用
 #       ci.sh <release_id> --bootstrap                             首次安装：三个应用全部构建
@@ -77,20 +78,17 @@ PY
 }
 if [ -n "$BASE_RELEASE_ID" ]; then check_base_release; fi
 
-# ---------------------------------------------------------------- 2) 干净源码与离线检查（§7.2）
-# 干净源码检查、版本要求和五个套件统一由 check.sh 执行；失败即停止，不进入构建。
+# ---------------------------------------------------------------- 2) 前端生产构建配置（doc 18 §3）：离线测试与镜像构建之前校验
+# 只读 $INSIGHTWEAVE_PROD_CONFIG_ROOT/frontend.env，不读开发目录或本地 dist/。两个地址读一次、校验一次，
+# 结果同时供构建输入摘要和 Docker build-arg 使用。
 cd "$REPO_ROOT"
-bash deploy/scripts/check.sh all
-GIT_SHA=$(git rev-parse HEAD)
-log "源码提交：$GIT_SHA"
-
-# ---------------------------------------------------------------- 3) 构建计划（doc 17 §3.2）
-# 前端使用开发工作区中的 Docker 构建配置。只传递两个 API 地址，不传递 env 文件；
-# 两个地址读一次，同时供构建输入摘要和 Docker build-arg 使用。
-frontend_env_file="${INSIGHTWEAVE_DEV_PROJECT_ROOT:?需要 INSIGHTWEAVE_DEV_PROJECT_ROOT}/frontend/.env.docker.local"
+prod_config_root="${INSIGHTWEAVE_PROD_CONFIG_ROOT:?需要 INSIGHTWEAVE_PROD_CONFIG_ROOT（生产配置目录绝对路径）}"
+[[ "$prod_config_root" = /* ]] || die "INSIGHTWEAVE_PROD_CONFIG_ROOT 必须是绝对路径"
 env_sync_python="${INSIGHTWEAVE_ENV_SYNC_PYTHON:?需要 INSIGHTWEAVE_ENV_SYNC_PYTHON}"
-frontend_origins=$("$env_sync_python" -B - "$frontend_env_file" <<'PY'
-import sys
+frontend_env_file="$prod_config_root/frontend.env"
+
+frontend_raw_json=$("$env_sync_python" -B - "$frontend_env_file" <<'PY'
+import json, sys
 from pathlib import Path
 
 from deploy.scripts.prepare_app_env import SyncError, load_parser, read_env_file
@@ -98,16 +96,62 @@ from deploy.scripts.prepare_app_env import SyncError, load_parser, read_env_file
 path = Path(sys.argv[1])
 names = ("VITE_API_BASE_URL", "VITE_NL2SQL_API_BASE_URL")
 try:
-    values = read_env_file(load_parser(), "frontend", path, "Docker 构建配置")
+    values = read_env_file(load_parser(), "frontend", path, "生产前端配置")
     for name in names:
         if not values.get(name, "").strip():
             raise SyncError(f"{path} 缺少非空的 {name}")
 except SyncError as exc:
     sys.exit(str(exc))
-print(*(values[name] for name in names), sep="\n")
+print(json.dumps([values[name] for name in names], ensure_ascii=False))
 PY
-) || die "无法读取前端构建配置"
-mapfile -t frontend_origins <<< "$frontend_origins"
+) || die "无法读取前端生产构建配置：$frontend_env_file"
+
+frontend_validated=$(printf '%s\n' "$frontend_raw_json" | node --input-type=module -e '
+import { pathToFileURL } from "node:url";
+
+let input = "";
+for await (const chunk of process.stdin) input += chunk;
+let values;
+try {
+  values = JSON.parse(input);
+} catch {
+  console.error("前端生产地址输入不是合法 JSON");
+  process.exit(1);
+}
+if (!Array.isArray(values) || values.length !== 2 || !values.every((v) => typeof v === "string")) {
+  console.error("前端生产地址输入格式不正确");
+  process.exit(1);
+}
+
+const { validateApiBaseUrl } = await import(
+  pathToFileURL(process.argv[1]).href
+).catch(() => {
+  console.error("无法加载前端地址校验模块 apiBaseUrl.ts");
+  process.exit(1);
+});
+const names = ["VITE_API_BASE_URL", "VITE_NL2SQL_API_BASE_URL"];
+const validated = values.map((value, index) => {
+  try {
+    return validateApiBaseUrl(value);
+  } catch (err) {
+    console.error(`${names[index]} 地址格式无效：${err instanceof Error ? err.message : "不合法"}`);
+    process.exit(1);
+  }
+});
+process.stdout.write(validated.join("\n"));
+' "$REPO_ROOT/frontend/src/api/apiBaseUrl.ts"
+) || die "前端生产地址校验失败：$frontend_env_file"
+mapfile -t frontend_origins <<< "$frontend_validated"
+[ "${#frontend_origins[@]}" -eq 2 ] || die "前端生产地址校验结果不完整"
+
+# ---------------------------------------------------------------- 3) 干净源码与离线检查（§7.2）
+# 干净源码检查、版本要求和五个套件统一由 check.sh 执行；失败即停止，不进入构建。
+bash deploy/scripts/check.sh all
+GIT_SHA=$(git rev-parse HEAD)
+log "源码提交：$GIT_SHA"
+
+# ---------------------------------------------------------------- 4) 构建计划（doc 17 §3.2）
+# 前端只传上面已校验的两个生产 API 地址，不传递 env 文件；同一组值供构建输入摘要和 Docker build-arg 使用。
 
 base_args=()
 [ -z "$BASE_RELEASE_ID" ] || base_args=(--base-snapshot "$DEPLOY_ROOT/releases/$BASE_RELEASE_ID")
@@ -130,7 +174,7 @@ while IFS=$'\t' read -r app action image reason; do
 done <<< "$plan_text"
 [ "${#SELECTED_IMAGE[@]}" -eq 3 ] || die "构建计划不完整"
 
-# ---------------------------------------------------------------- 4) 按服务构建（doc 17 §3.2）
+# ---------------------------------------------------------------- 5) 按服务构建（doc 17 §3.2）
 # 有镜像需要构建时才导出构建上下文：整棵提交树的归档，不传路径清单。Docker 的 COPY 和
 # 构建摘要因此取自同一 Git 提交，本机测试生成的文件和被忽略的本地文件不会混进镜像。
 build_args=()
@@ -159,7 +203,7 @@ else
   log "三个应用的构建输入都没有变化，本次不构建镜像"
 fi
 
-# ---------------------------------------------------------------- 5) 候选预检（§7.2）
+# ---------------------------------------------------------------- 6) 候选预检（§7.2）
 # 首版仍预检三个服务，使用计划选出的实际镜像（本次构建或复用的）。短时探测容器与现场应用容器无关。
 precheck_backend() {  # precheck_backend <应用> <镜像引用>；无端口/无数据卷/无外网；真实部署开关
   local app="$1" image="$2"
@@ -200,7 +244,7 @@ $DOCKER_BIN exec "$FE_PROBE" nginx -t >/dev/null 2>&1 \
   || { $DOCKER_BIN rm -f "$FE_PROBE" >/dev/null 2>&1; die "前端候选预检失败（nginx -t/静态页/SPA 回退）"; }
 $DOCKER_BIN rm -f "$FE_PROBE" >/dev/null
 
-# ---------------------------------------------------------------- 6) 候选清单（doc 17 §4.1）
+# ---------------------------------------------------------------- 7) 候选清单（doc 17 §4.1）
 # 记录三个应用实际选中的镜像引用、image ID 和构建输入摘要；预检失败时不会走到这里。
 export DOCKER_BIN
 "$PYTHON_BIN" "$MANIFEST_TOOL" candidate \

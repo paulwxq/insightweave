@@ -1,4 +1,4 @@
-"""由开发 .env 与 Docker 覆盖文件生成两份后端候选 env（doc 16 §3.2、§4）；只写宿主机受限目录，不输出变量值。"""
+"""由生产基础 .env 与 Docker 覆盖文件生成两份后端候选 env（doc 16、doc 18）；只写宿主机受限目录，不输出变量值。"""
 
 from __future__ import annotations
 
@@ -78,16 +78,20 @@ def read_env_file(parse_stream, service: str, path: Path, what: str) -> dict[str
 
 
 def merge_service(
-    parse_stream, dev_root: Path, deploy_root: Path, service: str
+    parse_stream, production_root: Path, service: str
 ) -> dict[str, str]:
-    dev = read_env_file(parse_stream, service, dev_root / service / ".env", "开发 .env")
+    if not production_root.is_absolute():
+        raise SyncError(f"--production-root 必须是绝对路径：{production_root}")
+    base = read_env_file(
+        parse_stream, service, production_root / f"{service}.env", "生产基础配置"
+    )
     override = read_env_file(
         parse_stream,
         service,
-        deploy_root / "config" / "overrides" / f"{service}.env",
-        "Docker 覆盖文件",
+        production_root / "overrides" / f"{service}.env",
+        "生产 Docker 覆盖文件",
     )
-    return {**dev, **override}  # Docker 覆盖文件的同名变量优先
+    return {**base, **override}  # Docker 覆盖文件的同名变量优先
 
 
 def _write_private_file(path: Path, lines: list[str]) -> None:
@@ -135,10 +139,18 @@ def write_candidate(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dev-root", required=True, type=Path, help="开发工作区绝对路径")
+    parser.add_argument(
+        "--production-root",
+        required=True,
+        type=Path,
+        help="生产配置目录绝对路径（含 <服务>.env 与 overrides/<服务>.env）",
+    )
     parser.add_argument("--deploy-root", required=True, type=Path, help="部署根目录")
     parser.add_argument("--release-id", required=True, help="本次发布的 release_id")
     args = parser.parse_args()
+    if not args.production_root.is_absolute():
+        print("[prepare_app_env] 错误：--production-root 必须是绝对路径", file=sys.stderr)
+        return 1
     if not RELEASE_ID_RE.fullmatch(args.release_id):
         print(
             f"[prepare_app_env] 错误：--release-id 只能使用字母、数字、_ . -，"
@@ -149,7 +161,7 @@ def main() -> int:
     try:
         parse_stream = load_parser()
         merged = {
-            service: merge_service(parse_stream, args.dev_root, args.deploy_root, service)
+            service: merge_service(parse_stream, args.production_root, service)
             for service in SERVICES
         }
         candidate = write_candidate(args.deploy_root, args.release_id, merged)

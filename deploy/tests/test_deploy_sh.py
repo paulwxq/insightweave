@@ -1994,14 +1994,14 @@ class TestAppConfigPromotion:
         for service in BACKENDS:  # 正式文件与候选逐字相同：首尾空格、# 和引号都保留
             assert env.formal[service].read_text(encoding="utf-8") == candidate
 
-    def test_dev_change_hidden_by_the_docker_override_is_reported_as_no_change(
+    def test_base_change_hidden_by_the_docker_override_is_reported_as_no_change(
         self, tmp_path
     ):
-        """开发文件改了被 Docker 覆盖的变量：合并后的候选与正式配置相同，按无变化处理。
+        """生产基础文件改了被 Docker 覆盖的变量：合并后的候选与正式配置相同，按无变化处理。
         本次候选和上一份正式配置都由真实的 prepare_app_env.py 生成。"""
         env = Env(tmp_path)
         self._ready(env)
-        dev = tmp_path / "dev"
+        prod = tmp_path / "production"
 
         def put(path, lines):
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -2011,7 +2011,7 @@ class TestAppConfigPromotion:
             subprocess.run(
                 [
                     sys.executable, str(PREPARE_TOOL),
-                    "--dev-root", str(dev), "--deploy-root", str(env.root),
+                    "--production-root", str(prod), "--deploy-root", str(env.root),
                     "--release-id", release_id,
                 ],
                 check=True, capture_output=True, text=True, cwd="/",
@@ -2019,18 +2019,21 @@ class TestAppConfigPromotion:
 
         shutil.rmtree(env.pending / "R1")  # 本次发布的候选配置改由同步程序生成
         for service in BACKENDS:
-            put(dev / service / ".env", ["APP_SETTING=first", "DEV_ONLY=1"])
+            put(prod / f"{service}.env", ["APP_SETTING=first", "BASE_ONLY=1"])
             put(
-                env.root / "config" / "overrides" / f"{service}.env",
+                prod / "overrides" / f"{service}.env",
                 ["APP_SETTING=pinned-by-override", "DEPLOY_CONTROL_TOKEN=t0k",
                  "SOURCE_CREDENTIAL_KEY=cr3d"],
             )
+            # 旧位置诱饵文件存在也不参与合并
+            put(env.root / "config" / "overrides" / f"{service}.env",
+                ["APP_SETTING=legacy-must-not-be-read"])
         generate("previous")
         for service in BACKENDS:  # 上一次发布生成的配置就是现在的正式文件
             shutil.copyfile(env.pending / "previous" / f"{service}.env", env.formal[service])
         shutil.rmtree(env.pending / "previous")
-        for service in BACKENDS:  # 开发文件：只改了被 Docker 覆盖的那个变量
-            put(dev / service / ".env", ["APP_SETTING=second", "DEV_ONLY=1"])
+        for service in BACKENDS:  # 基础文件：只改了被 Docker 覆盖的那个变量
+            put(prod / f"{service}.env", ["APP_SETTING=second", "BASE_ONLY=1"])
         generate("R1")
 
         result = env.run("release", "R1")
@@ -2039,8 +2042,8 @@ class TestAppConfigPromotion:
         for service in BACKENDS:
             assert env.formal[service].read_text(encoding="utf-8") == (
                 "APP_SETTING=pinned-by-override\n"
+                "BASE_ONLY=1\n"
                 "DEPLOY_CONTROL_TOKEN=t0k\n"
-                "DEV_ONLY=1\n"
                 "SOURCE_CREDENTIAL_KEY=cr3d\n"
             )
             assert stat.S_IMODE(env.formal[service].stat().st_mode) == 0o600
