@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from datetime import datetime
 import uuid
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,12 @@ HOST_PORTS = (
     ("neo4j", 7687, "7687/tcp"),
     ("postgres", 6432, "5432/tcp"),
 )
+AUTOSTART_SERVICES = ("postgres", "neo4j", "milvus", "metaweave", "nl2sql", "attu")
+LINK_CONSUMERS = {
+    "postgres": ("metaweave", "nl2sql"),
+    "neo4j": ("metaweave", "nl2sql"),
+    "milvus": ("metaweave", "nl2sql", "attu"),
+}
 _CONTROL_CONFIG_CHECK = (
     "import os; from deploy.runtime.lifecycle import load_contract_version; "
     "assert os.environ.get('DEPLOY_CONTROL_ENABLED') == '1'; "
@@ -955,6 +962,172 @@ def use_snapshot_images(data: dict) -> None:
         os.environ[app.upper() + "_IMAGE"] = data["applications"][app]["image"]
 
 
+# ---------------------------------------------------------------- doc 18.2：依赖联动名单与原容器自动启动
+
+
+def validate_pending_rebuilds(data: dict) -> dict[str, list[str]]:
+    """严格校验 pending_dependency_rebuilds：缺失或 {} 返回空字典，非法抛出 ValueError，不当作空名单。"""
+    if not isinstance(data, dict):
+        raise ValueError("deployment.json 必须是 JSON 对象")
+    if "pending_dependency_rebuilds" not in data:
+        return {}
+    raw = data["pending_dependency_rebuilds"]
+    if not isinstance(raw, dict):
+        raise ValueError("pending_dependency_rebuilds 必须是 JSON 对象（{} 或省略）")
+    by_db: dict[str, list[str]] = {}
+    for db, consumers in raw.items():
+        if db not in LINK_CONSUMERS:
+            raise ValueError(f"pending_dependency_rebuilds 含未知数据库服务：{db}")
+        if not isinstance(consumers, list) or not consumers:
+            raise ValueError(f"pending_dependency_rebuilds.{db} 必须是非空数组")
+        picked: list[str] = []
+        for consumer in consumers:
+            if not isinstance(consumer, str) or consumer not in LINK_CONSUMERS[db]:
+                raise ValueError(
+                    f"pending_dependency_rebuilds.{db} 含非直接依赖该库的服务：{consumer}"
+                )
+            if consumer not in picked:
+                picked.append(consumer)
+        by_db[db] = [c for c in LINK_CONSUMERS[db] if c in picked]
+    return {db: by_db[db] for db in DATABASES if db in by_db}
+
+
+def merge_pending_rebuilds(old: dict[str, list[str]], new: dict[str, list[str]]) -> dict[str, list[str]]:
+    merged: dict[str, list[str]] = {}
+    for db in DATABASES:
+        consumers = [c for c in LINK_CONSUMERS[db] if c in (old.get(db, []) + new.get(db, []))]
+        if consumers:
+            merged[db] = consumers
+    return merged
+
+
+def read_deployment_state(path: Path) -> dict:
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except OSError as exc:
+        raise ValueError(f"deployment.json 不可读（{type(exc).__name__}）") from exc
+    except ValueError as exc:
+        raise ValueError("deployment.json 不是合法 JSON，拒绝改写") from exc
+    if not isinstance(data, dict):
+        raise ValueError("deployment.json 不是 JSON 对象，拒绝改写")
+    validate_pending_rebuilds(data)
+    return data
+
+
+def pending_rebuilds_command(path: Path, merge_json: str | None) -> dict[str, list[str]]:
+    data = read_deployment_state(path)
+    current = validate_pending_rebuilds(data)
+    if merge_json is None:
+        return current
+    try:
+        parsed = json.loads(merge_json)
+    except ValueError as exc:
+        raise ValueError("待合并的依赖联动名单不是合法 JSON") from exc
+    new_map = validate_pending_rebuilds({"pending_dependency_rebuilds": parsed})
+    merged = merge_pending_rebuilds(current, new_map)
+    stored = data.get("pending_dependency_rebuilds", {})
+    if merged and merged != stored:
+        data["pending_dependency_rebuilds"] = merged
+        data["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        write_json(path, data)
+    return merged
+
+
+def _compose_argv(path: Path, env_file: Path, project: str) -> list[str]:
+    return [
+        "compose", "--project-directory", str(path),
+        "-f", str(path / "compose.yaml"),
+        "--env-file", str(env_file),
+        "--project-name", project,
+    ]
+
+
+def query_dependency_containers(compose: list[str], project: str) -> dict[str, dict[str, str]]:
+    """六个依赖/应用原容器的 ID 与 .State.Status：各唯一匹配一个且只能是 running 或 exited。"""
+    out: dict[str, dict[str, str]] = {}
+    for service in AUTOSTART_SERVICES:
+        try:
+            raw = docker(*compose, "ps", "--all", "-q", service)
+        except ValueError as exc:
+            raise ValueError(f"{service} 容器状态查询失败：{exc}") from exc
+        ids = raw.split()
+        if len(ids) != 1:
+            raise ValueError(f"{service} 容器缺失或重复（匹配到 {len(ids)} 个），拒绝自动启动")
+        cid = ids[0]
+        try:
+            labels = json.loads(docker("inspect", "--format", "{{json .Config.Labels}}", cid) or "{}")
+        except ValueError as exc:
+            raise ValueError(f"{service} 容器标签读取失败") from exc
+        if (
+            not isinstance(labels, dict)
+            or labels.get("com.docker.compose.project") != project
+            or labels.get("com.docker.compose.service") != service
+        ):
+            raise ValueError(f"{service} 容器的 Compose 项目或服务标签不符：{cid}")
+        status = docker("inspect", "--format", "{{.State.Status}}", cid)
+        if status not in ("running", "exited"):
+            raise ValueError(f"{service} 容器状态为 {status or '空'}，仅 running/exited 可普通发布")
+        out[service] = {"id": cid, "status": status}
+    return out
+
+
+def _mounts_set_for_cid(cid: str) -> set[tuple[str, ...]]:
+    mounts: set[tuple[str, ...]] = set()
+    for item in docker("inspect", "--format", MOUNTS_FORMAT, cid).split(";"):
+        parts = item.split("|")
+        if len(parts) == 3:
+            mounts.add(tuple(parts))
+    return mounts
+
+
+def precheck_autostart(path: Path, env_file: Path, project: str, expected_states: dict) -> None:
+    """首次 docker start 前对六个原容器核对 ID、状态与初查一致，以及镜像 ID、持久卷名/挂载点和卷存在性（只读，不建卷）。"""
+    if not isinstance(expected_states, dict) or set(expected_states) != set(AUTOSTART_SERVICES):
+        raise ValueError("precheck-autostart 需要全部六个服务的预期容器状态")
+    for service, entry in expected_states.items():
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("id"), str)
+            or not entry["id"]
+            or any(ch.isspace() for ch in entry["id"])
+            or entry.get("status") not in ("running", "exited")
+        ):
+            raise ValueError(f"{service} 预期容器 ID 或状态无效")
+    data = load_snapshot(path, env_file, project)
+    use_snapshot_images(data)
+    compose = _compose_argv(path, env_file, project)
+    states = query_dependency_containers(compose, project)
+    for service in AUTOSTART_SERVICES:
+        expected = expected_states[service]
+        now = states[service]
+        if now["id"] != expected["id"] or now["status"] != expected["status"]:
+            raise ValueError(
+                f"{service} 容器 ID 或状态与初查不一致（{expected['status']} -> {now['status']}），拒绝按本次启动处理"
+            )
+    rendered = compose_config(path / "compose.yaml", env_file, project)
+    for service in AUTOSTART_SERVICES:
+        cid = expected_states[service]["id"]
+        actual_image = docker("inspect", "--format", "{{.Image}}", cid)
+        if service in BACKENDS:
+            expected_image = data["applications"][service]["image_id"]
+        else:
+            ref = data["upstream_images"][UPSTREAM_SERVICES[service]]
+            expected_image = docker("image", "inspect", "--format", "{{.Id}}", ref)
+        if actual_image != expected_image:
+            raise ValueError(f"{service} 原容器实际镜像 ID 与 current/上游镜像不符，拒绝启动")
+        expected_vols = _named_volumes(rendered, service, project)
+        if expected_vols:
+            mounts = _mounts_set_for_cid(cid)
+            for volume, target in sorted(expected_vols.items()):
+                if ("volume", volume, target) not in mounts:
+                    raise ValueError(f"{service} 原容器持久卷挂载不符：{volume} → {target}")
+                try:
+                    docker("volume", "inspect", volume)
+                except ValueError as exc:
+                    raise ValueError(f"{service} 持久卷不存在或不可读：{volume}") from exc
+
+
 def running_container(compose: list[str], service: str) -> str:
     """不存在/已退出返回空；Docker 读取失败或状态未知明确报错。"""
     cid = docker(*compose, "ps", "--all", "-q", service)
@@ -1189,6 +1362,18 @@ def main() -> int:
     )
     difference.add_argument("--env-file", type=Path, required=True)
     difference.add_argument("--project", required=True)
+    pending = sub.add_parser("pending-rebuilds")
+    pending.add_argument("--state", type=Path, required=True)
+    pending.add_argument("--merge", default=None)
+    dep_containers = sub.add_parser("dependency-containers")
+    dep_containers.add_argument("--snapshot", type=Path, required=True)
+    dep_containers.add_argument("--env-file", type=Path, required=True)
+    dep_containers.add_argument("--project", required=True)
+    precheck_auto = sub.add_parser("precheck-autostart")
+    precheck_auto.add_argument("--snapshot", type=Path, required=True)
+    precheck_auto.add_argument("--env-file", type=Path, required=True)
+    precheck_auto.add_argument("--project", required=True)
+    precheck_auto.add_argument("--expected-states", required=True)
     timeout = sub.add_parser("stop-timeout")
     timeout.add_argument("--compose-file", type=Path, required=True)
     timeout.add_argument("--env-file", type=Path, required=True)
@@ -1298,6 +1483,21 @@ def main() -> int:
             if not volume:
                 raise ValueError("Neo4j 的 /plugins 未挂载命名卷")
             print(volume)
+        elif args.command == "pending-rebuilds":
+            result = pending_rebuilds_command(args.state, args.merge)
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        elif args.command == "dependency-containers":
+            path = args.snapshot.resolve()
+            data = load_snapshot(path, args.env_file, args.project)
+            use_snapshot_images(data)
+            states = query_dependency_containers(_compose_argv(path, args.env_file, args.project), args.project)
+            print(json.dumps(states, ensure_ascii=False, sort_keys=True))
+        elif args.command == "precheck-autostart":
+            try:
+                expected_states = json.loads(args.expected_states)
+            except ValueError as exc:
+                raise ValueError("--expected-states 不是合法 JSON") from exc
+            precheck_autostart(args.snapshot.resolve(), args.env_file, args.project, expected_states)
         elif args.command == "compose-diff":
             difference = compose_changes(
                 args.current, args.candidate, args.env_file, args.project
@@ -1382,6 +1582,9 @@ def main() -> int:
             "ports": "宿主端口预检失败",
             "check-candidate": "候选清单核验失败",
             "compose-diff": "Compose 定义比较未通过",
+            "pending-rebuilds": "依赖联动名单处理失败",
+            "dependency-containers": "原容器状态查询失败",
+            "precheck-autostart": "自动启动前预检失败",
         }.get(args.command, "发布快照核验失败")
         print(f"{label}：{exc}", file=sys.stderr)
         return 1

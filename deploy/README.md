@@ -27,14 +27,14 @@ PR 合并到公开仓 paulwxq/insightweave 的 main
 
 普通 `deploy.sh release` 更新已有部署，要求：
 
-- `deployment.json` 的 `phase` 为 `ready`，无维护标记，当前版本的可信快照可用，没有 `pending_config_release_id`。
-- 四个基础服务 `postgres`、`neo4j`、`milvus`、`attu` 已运行，实际镜像 ID 与目标快照的上游镜像一致，数据库及必要对象等依赖检查通过。
-- 两个现有后端 `metaweave`、`nl2sql` 已运行，部署控制接口可达且状态、契约合法，随后能够完成排空；两个后端容器的实际镜像 ID 与 `current` 清单记录的一致（doc 17）。
-- 候选的 Compose 不改变服务集合、四个基础服务镜像、现有持久卷绑定或现有网络定义；常规服务配置、相对路径挂载文件和现有网络连接变化可以按服务发布（Doc 17.1）。
+- `deployment.json` 的 `phase` 为 `ready`，无维护标记，当前版本的可信快照可用，没有 `pending_config_release_id`（非空时须先 `rollback <current>` 恢复，不能与普通联动名单混淆）。可选字段 `pending_dependency_rebuilds` 非空且格式合法时不阻塞普通发布，由脚本自动补齐联动替换与读取验证；格式非法时发布和回退都在启动前报错。
+- **Doc 18.2（自动发布执行待发布源码检出里的 `deploy.sh`，能否自动启动取决于本次执行的脚本是否含本方案，不要求此前部署的 `current` 已含该改动；本次执行的脚本不含本方案时仍要求四个基础服务和两个后端已运行）**：六个依赖/应用原容器（`postgres`、`neo4j`、`milvus`、`metaweave`、`nl2sql`、`attu`）各唯一匹配一个本项目原容器且状态为 `running` 或 `exited`。`running` 跳过启动，只有 `exited` 加入按 ID 启动清单；缺失、重复、`created`/`paused`/`restarting`/`removing`/`dead` 或状态未知、标签不符、实际镜像 ID 或持久卷挂载/卷存在性不符、五个宿主端口（`18080`、`3000`、`7474`、`7687`、`6432`）被占用，均在首次 `docker start` 前整批拒绝。单独调用 `preflight` 或 `verify-running` 时，对各自要求运行的服务仍严格核验。
+- 启动原容器后，上游镜像、数据库及必要对象、后端控制接口与契约、目标配置解析仍须通过既有预检；排空、按需替换和两阶段冒烟规则不变。
+- 候选 Compose 不改变服务集合、四个基础服务镜像、现有持久卷绑定或现有网络定义（禁止项在自动启动前比较并拒绝）；常规服务配置、相对路径挂载文件和现有网络连接变化按 Doc 17.1 发布。
 
-这里要求运行的是**容器**；镜像是构建产物，没有“启动状态”。日常使用建议保持七个项目服务正常，但前端 `frontend` 提前运行并非普通新版本发布的硬性条件，发布过程会按目标版本保留或启动它。Docker Desktop 中其他项目的容器不需要启动。
+这里要求运行的是**容器**；镜像是构建产物，没有“启动状态”。前端 `frontend` 不提前用旧镜像启动，沿用原发布按目标版本保留、补起或替换的规则。Docker Desktop 中其他项目的容器不需要启动，也不会被启动。
 
-若只启动 Docker Desktop，而上述基础服务或后端仍停止，普通自动发布会在依赖预检阶段停止。应先核实并恢复现有部署，再发布。七个容器已被删除时，见[恢复当前版本](#七个容器被删除后恢复当前版本)。首次安装走 bootstrap。
+打开 Docker Desktop 本身不启动容器；只有普通 `release`（合并后的自动发布、只改配置后的完整重跑和手动 `release` 共用）会在锁内按需启动 `exited` 原容器。首次安装、回退和手工恢复不自动启动数据库。七个容器已被删除时仍见[恢复当前版本](#七个容器被删除后恢复当前版本)；容器处于 `created`/`paused` 等异常状态或卷/端口异常时，排除故障后重试或走对应恢复入口。
 
 以上是运行环境前提，不能保证整个发布必然成功；来源核验、测试、构建、端口检查和冒烟等仍须通过。
 
@@ -99,6 +99,29 @@ doc 16 起 `release` 必须带本次发布的候选配置（`CANDIDATE_APP_CONFI
 
 正常发布保留前端时，要求容器的镜像引用与实际 image ID 均与目标一致；同标签但实际 ID 不符时强制重建。保留前端则在后端就绪后执行 `nginx -t` 和 reload，再做两阶段冒烟，不能只凭标签相同认定已恢复。失败恢复按 `started_services` 重建受影响服务及数据库直接消费者，手动回退按两个快照的实际差异选择服务；保留的前端同样 reload（Doc 17.1）。
 
+### 自动启动已停止的原容器与依赖联动（Doc 18.2）
+
+普通 `release` 在锁内先处理已停止原容器：自动发布执行的是**待发布源码检出里的 `deploy.sh`**，手动发布执行运维检出的 `deploy.sh`，所以能否自动启动取决于本次执行的脚本，不要求此前部署的 `current` 已含本方案。本次执行的脚本不含本方案时，自动启动不生效，仍按原前置条件要求容器已运行。
+
+锁内顺序如下：
+
+1. **基线与 Compose 比较**：核对 `phase=ready`、无维护标记、无 `pending_config_release_id`、`pending_dependency_rebuilds` 格式合法、候选配置目录归属与权限，以及当前快照加载、候选清单/基线/复用镜像核对；保存候选 Compose 路径并在主 Shell 先算 `compose_diff "$current"`，服务集合、基础镜像、持久卷换绑或网络定义变化在启动前拒绝（两份 Compose 的 `format: raw` 检查在后面的快照登记之后才执行）。
+2. **查询与整批预检**：子 Shell 固定 `current` 快照 Compose 与镜像变量、正式配置，用快照 Compose 对六个原容器执行 `compose ps --all -q` 并核对项目/服务标签与 `.State.Status`（快照完整性由 `release_manifest.py` 的 `load_snapshot` 核对，不额外重复调用 CLI `load`）。需要启动时，在 `precheck-autostart` 中先对照初查同时复核六个容器 ID **和状态**未变，再核对后端对 `current` 清单、四个基础服务对上游镜像的实际 image ID，核对持久卷名、挂载点与 `volume inspect` 存在性（不调用 `volume create`），并复用 `precheck_ports` 检查全部五个端口。
+3. **先记名单再分批启动**：按启动前状态算出本轮新联动（复用 `direct_consumers` 关系），与已有 `pending_dependency_rebuilds` 按库合并去重；有变化时先原子写入状态并在日志列出联动关系，写入失败在首次 `docker start` 前停止。第一条 `start` 前复核六个容器 ID 和状态与初查一致，并在每个目标 `docker start` 前再次确认仍是初查原 ID 且当前状态仍为 `exited`（外部已启动或状态变化一律拒绝，不把外部启动算作本次结果）；只用 `docker start` 按 ID 启动，不用 `compose up`、不拉镜像、不重建容器。只要 `to_start` 非空，第一批启动后（即使三个库本就 running）先等 `postgres`/`neo4j`/`milvus` 全部 healthy 才进入下一批，两批之间保留状态复核，启动第二批后再等 `metaweave`/`nl2sql`/`attu` 这一组（即使本批无启动项）全部 healthy，任一未通过即停止、不进入下一批或替换；健康时点只在 `wait_healthy` 通过后才写入。无启动但有旧联动名单时单独确认名单涉及的库健康；全部运行且无旧名单时不增加健康检查开销。本次启动了后端时，前端运行状态查询失败即停止（不用 `|| true` 当成未运行），原前端仍在运行则立即 `nginx -t` 与 reload；前端已停则留给原流程补起。子 Shell 以 stdout 返回合并名单与健康时点 JSON，诊断日志走 stderr。
+4. **回到主 Shell 与原发布流程**：主 Shell 的候选 `COMPOSE_FILE` 未被改变，执行 `verify_running_backends "$current"` 后按已保存的 `diff` 计算初始 `replace`，随后 `snapshot_release` 创建候选快照，再加载候选快照并执行两份 `format: raw` 检查、受保护配置与共享密钥比较、配置差异计算、前端目标状态判断并把 `pending_dependency_rebuilds` 并入 `replace` 去重，之后才进入 `precheck_ports`、`preflight_existing_services`、`plan_consumer_links` 与 APOC/Attu 基线，再到 `state_write deploying`、排空与替换。
+
+**联动只影响容器，不改构建范围**：七个容器全停或仅后端/Attu 停止时，补启动不新增联动名单。数据库因停止被补启动时，把首次启动前仍在运行的 `direct_consumers`（PostgreSQL/Neo4j → MetaWeave、NL2SQL；Milvus → MetaWeave、NL2SQL、Attu）并入 `replace` 并去重（同一应用只替换一次；数据库本身不因此加入 `replace`）。镜像仍按构建输入摘要复用或构建；Compose 变化导致的数据库重建仍走 Doc 17.1 原有联动表与保留读取规则。`docker start` 不计入 `started_services`，实际替换批次仍按原规则登记。
+
+**`pending_dependency_rebuilds` 字段规则**（仅存于 `state/deployment.json`）：
+
+- 示例 `{"postgres": ["metaweave", "nl2sql"]}`。缺失或 `{}` 视为空；字段存在时必须是 JSON 对象，键只能是 `postgres`/`neo4j`/`milvus`，值为非空数组且只含该库直接消费者（`attu` 只能出现在 `milvus` 下）。类型错误、空数组、未知库或不符的依赖关系在启动或改写前报错，不当成空名单；状态文件不可读、非 JSON 或名单非法时，`state_write` 也拒绝改写并保留原文件。
+- 写入 `deploying`、`recovery_required`、`ready` 或只清除 `pending_config_release_id`（`--clear-pending`）时都显式保留该名单；`pending_config_release_id` 非空仍要求先恢复，两者语义严格区分。
+- 在进入候选快照、维护或替换之前，自动启动子步骤已对所有联动名单涉及的库确认 `healthy` 并仅在确认后记录健康时点（失败保留原版本与名单，不进入维护、不执行 `up`）。替换后在开放入口前通过 `dependency_read` 的 `rebuilt` 路径验证每对名单关联（按 `(数据库, 消费者)` 去重；Attu 先按原流程建连接并采集基线再核对集合）。只有名单内应用全部完成替换、对应读库验证通过，且发布或原版本完整恢复验收成功后，才在写回 `ready` 的同一次原子写入中清除；恢复只覆盖部分联动应用时保留整份名单。
+
+**失败、重试与回退**：自动启动不改写 `current`/`previous`、正式 env 或维护标记。在自动启动子步骤和随后的 `verify_running_backends` 阶段失败时（启动、健康等待、前端状态查询、Nginx 刷新或启动前预检失败），**不创建本次发布快照**、`phase` 保持 `ready`、不写 `deploying`、不动正式配置与维护标记，已启动的原容器保留不自动停回，联动名单保留。`snapshot_release` 之后的 `format: raw`、受保护配置、目标预检等阶段失败同样发生在 `deploying` 之前，但候选快照可能已登记。`ready` 只反映部署记录，不证明容器运行。重跑条件是现场 `ready`、无维护标记、无 `pending_config_release_id`、无在途发布且来源仍有效：优先完整重跑普通发布，只补启仍为 `exited` 的容器并自动完成剩余联动，不要求手工清空名单。
+
+`rollback` 在锁内先校验名单，在改写正式配置或切换容器前判断：名单为空时沿用原流程；非空时 `rollback previous` 一律拒绝，`rollback current` 在 `ready` 且无其他待恢复事项时拒绝并提示重跑普通发布（不误报“同版本核验通过”）。现场处于 `deploying`/`recovery_required`、有 `started_services`、`pending_config_release_id` 或维护标记等需要恢复的情形允许恢复 `current`：若仅恢复正式配置（如 `ready` 下同时有 `pending_config_release_id` 且公共核验通过），只清除 `pending_config_release_id`，日志明确写明“仅恢复并核对了正式配置、仍需重跑普通发布”而不输出“同版本核验通过”，名单继续保留；部分容器恢复同样保留整份名单，只有全部联动应用重建且读库验证通过的恢复才清除。回退不会用 `docker start` 启动已停止数据库，不能用 `rollback <current>` 代替自动启动。
+
 ### 构建范围与替换范围（doc 17）
 
 **基线。** 日常发布以 `deployment.json` 的 `current` 快照为基线。`ci.sh <release_id> --base-release <current>` 在测试和构建之前核对：`phase=ready`、`current` 等于传入的基线、没有维护标记、没有 `pending_config_release_id`，基线清单、快照文件和本地镜像有效。手动与自动发布共用这一处检查。首次安装用 `ci.sh <release_id> --bootstrap`，三个应用全部构建；两个模式必须二选一。缺少可信基线或基线镜像 ID 不符时停止，按现有恢复流程处理。
@@ -121,6 +144,7 @@ doc 16 起 `release` 必须带本次发布的候选配置（`CANDIDATE_APP_CONFI
 
 有容器需要替换时，仍按现有流程进入维护并排空两个后端，只对 `replace` 集合执行 `up -d --no-deps --no-build --pull never --force-recreate`。先逐个重建选中的 PostgreSQL、Milvus、Neo4j，按 Compose 与旧容器的较大值设置停止超时，健康后等待实测秒数并做独立 infra 与保留消费者首次读取；再重建后端和 Attu，最后处理前端。每批 `up` 前原子并入 `started_services`。两个后端的配置都没有变化时不改写正式文件。非空的替换集合成功后，原 `current` 成为 `previous`。切换失败按 `started_services` 和数据库全部直接消费者恢复，正常手动回退按两个快照的差异选择服务。发布日志记录构建、复用、保留、联动或替换的结果及原因，配置差异只记变量名和文件路径。依赖读取不经过前端：数据库重建后前端可能还没替换或补启动，请求在消费者自己的容器里发出（后端用镜像内的 curl，Attu 用镜像内的 Node）。本次重建的 NL2SQL 直接在它的新容器里用已有的检查器核对目标库，不看登记数据。保留的 NL2SQL 只能经它自己的 readiness 证明读取：进入维护前先探测一次，旧进程现在读得到两个知识库才保留，否则改为联动重建——新栈没有登记数据源、源停用或只有失败的发布都是正常状态，不要求先发布数据。
 
+Attu 检查使用目标 MetaWeave 配置中的 `MILVUS_DATABASE`，与基础设施检查一致。发布时读取候选 env，回退和失败恢复时读取正式 env。
 
 ### APOC 文件校验（问题 7，已修正）
 

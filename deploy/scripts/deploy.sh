@@ -60,25 +60,39 @@ mkdir -p "$STATE_DIR" "$RELEASES_DIR" "$CONTROL_DIR" "$LOG_DIR"
 
 # ---------------------------------------------------------------- 状态（原子）
 
-state_write() {  # state_write <phase> <current> <previous> <op> [--pending <id>|--clear-pending|--fresh-services]
-  local pending="keep" started="keep"
-  case "${5-}" in
-    "") ;;
-    --pending) pending="set:$6" ;;
-    --clear-pending) pending="clear" ;;
-    --fresh-services) started="empty" ;;
-    *) die "state_write 未知参数：$5" ;;
-  esac
-  $PYTHON_BIN - "$STATE_FILE" "$1" "$2" "$3" "$4" "$pending" "$started" <<'PY' || return 1
-import json, os, sys, tempfile
-path, phase, current, previous, op, pending, started = sys.argv[1:8]
-data = {"phase": phase, "current": current or None, "previous": previous or None,
-        "last_operation": op, "updated_at": __import__("datetime").datetime.now().isoformat(timespec="seconds")}
+state_write() {  # state_write <phase> <current> <previous> <op> [--pending <id>|--clear-pending|--fresh-services|--clear-rebuilds]
+  local phase="$1" cur="$2" prev="$3" op="$4" pending="keep" started="keep" rebuilds="keep"
+  shift 4
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --pending) [ "$#" -ge 2 ] || die "state_write --pending 缺少 release_id"; pending="set:$2"; shift 2 ;;
+      --clear-pending) pending="clear"; shift ;;
+      --fresh-services) started="empty"; shift ;;
+      --clear-rebuilds) rebuilds="clear"; shift ;;
+      *) die "state_write 未知参数：$1" ;;
+    esac
+  done
+  $PYTHON_BIN - "$STATE_FILE" "$phase" "$cur" "$prev" "$op" "$pending" "$started" "$rebuilds" "$MANIFEST_TOOL" <<'PY' || return 1
+import importlib.util, json, os, sys, tempfile
+path, phase, current, previous, op, pending, started, rebuilds, manifest_path = sys.argv[1:10]
+spec = importlib.util.spec_from_file_location("iw_release_manifest_state", manifest_path)
+rm = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rm)
 try:
     with open(path, encoding="utf-8") as existing:
         old = json.load(existing)
-except (OSError, ValueError, TypeError):
+except FileNotFoundError:
     old = {}
+except (OSError, ValueError, TypeError) as exc:
+    raise SystemExit(f"deployment.json 无法读取或不是合法 JSON，拒绝改写（{type(exc).__name__}）")
+if not isinstance(old, dict):
+    raise SystemExit("deployment.json 不是 JSON 对象，拒绝改写")
+try:
+    deps = rm.validate_pending_rebuilds(old)
+except ValueError as exc:
+    raise SystemExit(f"拒绝改写含无效联动名单的状态：{exc}")
+data = {"phase": phase, "current": current or None, "previous": previous or None,
+        "last_operation": op, "updated_at": __import__("datetime").datetime.now().isoformat(timespec="seconds")}
 if pending == "keep":
     pending = "set:" + old["pending_config_release_id"] if old.get("pending_config_release_id") else "clear"
 if pending.startswith("set:"):
@@ -91,13 +105,17 @@ if phase != "ready":
     # 手工恢复后交接来的数据库：续跑时仍要核对新消费者读取它们，随服务列表一起保留，写回 ready 时一并清除
     if isinstance(old.get("handed_over_databases"), list):
         data["handed_over_databases"] = old["handed_over_databases"]
+# Doc 18.2 §3.5：pending_dependency_rebuilds 在 deploying/recovery_required/ready 与清除 pending_config_release_id 时均保留，
+# 仅在完整替换/恢复并验证读取成功后由调用方显式传 --clear-rebuilds 清除。
+if rebuilds != "clear" and deps:
+    data["pending_dependency_rebuilds"] = deps
 d = os.path.dirname(path)
 fd, tmp = tempfile.mkstemp(dir=d)
 with os.fdopen(fd, "w") as f:
     json.dump(data, f, ensure_ascii=False, indent=1); f.flush(); os.fsync(f.fileno())
 os.replace(tmp, path)
 PY
-  if [ "$1" = deploying ]; then OPERATION_STARTED=1; fi
+  if [ "$phase" = deploying ]; then OPERATION_STARTED=1; fi
 }
 state_get() {  # state_get <field>
   $PYTHON_BIN - "$STATE_FILE" "$1" <<'PY'
@@ -591,10 +609,12 @@ dependency_read() {  # dependency_read <数据库> <消费者> <时限秒> [heal
     --healthy-after "$healthy_after" --baseline "$STATE_DIR/.attu-milvus-baseline.json" "${rebuilt[@]}"
 }
 
-prepare_attu_baseline() {
+prepare_attu_baseline() {  # 默认使用当前切换阶段选定的后端配置；采集保留基线时可显式传入目标配置文件
+  local milvus_database
+  milvus_database=$(raw_env_value "${1:-$METAWEAVE_ENV_FILE}" MILVUS_DATABASE) || return 1
   DEPLOY_CONTROL_TOKEN="$(control_token)" $PYTHON_BIN "$(dirname "$BASH_SOURCE")/dependency_read.py" prepare-attu \
     --compose-file "$COMPOSE_FILE" --env-file "$ENV_FILE" --project "$PROJECT" \
-    --baseline "$STATE_DIR/.attu-milvus-baseline.json"
+    --baseline "$STATE_DIR/.attu-milvus-baseline.json" --milvus-database "$milvus_database"
 }
 
 SOURCE_PROBE=""  # 进入维护前对保留的 NL2SQL 的一次探测结果：usable <数据源> / unusable <原因> / unknown
@@ -675,7 +695,7 @@ prepare_retained_attu() {  # 为计划保留的 Attu 采集基线；结果记在
   for row in "${RETAINED_READS[@]}"; do
     IFS='|' read -r _ consumer _ _ _ _ <<< "$row"
     [ "$consumer" = attu ] || continue
-    ATTU_BASELINE_STATE=$(prepare_attu_baseline) || return 1
+    ATTU_BASELINE_STATE=$(prepare_attu_baseline "$@") || return 1
     return 0
   done
   return 0
@@ -696,6 +716,178 @@ link_attu_when_baseline_empty() {  # link_attu_when_baseline_empty <replace 数�
   RETAINED_READS=("${kept[@]}")
   log "计划 attu：联动重建；Attu 基线是空列表，无法证明保留的旧连接仍读取目标库，重建后重新建立连接"
   log "最终替换范围：${target[*]}"
+}
+
+
+# ---------------------------------------------------------------- Doc 18.2：普通发布前自动启动原容器与联动补齐
+
+ensure_pending_db_health_times() {  # ensure_pending_db_health_times <pending_json>：仅对未记时点的联动库确认健康并记时点
+  local pending_json="$1" pending_dbs db
+  pending_dbs=$($PYTHON_BIN -c 'import json,sys; print("\n".join(json.loads(sys.argv[1]).keys()))' "$pending_json") \
+    || { log "解析待确认健康的联动库名单失败（拒绝跳过）"; return 1; }
+  while IFS= read -r db; do
+    [ -n "$db" ] || continue
+    if [ -z "${DB_HEALTHY_AFTER[$db]:-}" ]; then
+      wait_healthy "$db" || { log "联动数据库 $db 健康确认失败"; return 1; }
+      DB_HEALTHY_AFTER["$db"]=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+    fi
+  done <<< "$pending_dbs"
+}
+
+auto_start_stopped() {  # auto_start_stopped <current>：stdout 仅输出 JSON {pending, healthy_after}；诊断日志走 stderr
+  (
+    local current="$1" states_json merged_json new_links to_start="" running_frontend started_backend=0
+    local svc db c cid st cs consumers_csv started_csv batch2_todo="" started_list=""
+    local auto_order="postgres neo4j milvus metaweave nl2sql attu"
+    declare -A initial_id=() initial_status=()
+    local -a cur_images=() link_args=() db_started=() batch2_started=() healthy_args=()
+    local cur_raw states_rows link_rows
+    # 子 shell 内日志统一输出到 stderr，stdout 只承载返回给主 Shell 的 JSON 结果
+    log() { printf '[deploy] %s %s\n' "$(date '+%H:%M:%S')" "$*" >&2; }
+
+    # 子 Shell 直接固定 current 快照 Compose 与镜像变量（不额外调用 CLI load；快照完整性由下方子命令 load_snapshot 核验）
+    COMPOSE_FILE="$RELEASES_DIR/$current/compose.yaml"
+    cur_raw=$($PYTHON_BIN -c 'import json,sys; a=json.load(open(sys.argv[1]))["applications"]; [print(a[k]["image"]) for k in ("metaweave","nl2sql","frontend")]' "$RELEASES_DIR/$current/manifest.json") \
+      || { log "读取 current=$current 清单镜像失败，不启动容器"; exit 1; }
+    mapfile -t cur_images <<< "$cur_raw"
+    [ "${#cur_images[@]}" = 3 ] || { log "current=$current 清单缺少三个应用镜像"; exit 1; }
+    export METAWEAVE_IMAGE="${cur_images[0]}" NL2SQL_IMAGE="${cur_images[1]}" FRONTEND_IMAGE="${cur_images[2]}"
+    use_formal_app_config
+    states_json=$($PYTHON_BIN "$MANIFEST_TOOL" dependency-containers \
+      --snapshot "$RELEASES_DIR/$current" --env-file "$ENV_FILE" --project "$PROJECT") \
+      || { log "六个依赖/应用原容器状态查询或校验失败，整批不启动"; exit 1; }
+    $PYTHON_BIN "$MANIFEST_TOOL" pending-rebuilds --state "$STATE_FILE" >/dev/null \
+      || { log "pending_dependency_rebuilds 校验失败，不启动容器"; exit 1; }
+    states_rows=$($PYTHON_BIN -c 'import json,sys; [print("%s|%s|%s" % (k, v["id"], v["status"])) for k,v in json.loads(sys.argv[1]).items()]' "$states_json") \
+      || { log "解析初查容器状态行失败，不启动容器"; exit 1; }
+    while IFS='|' read -r svc cid st; do
+      [ -n "$svc" ] || continue
+      initial_id["$svc"]="$cid"; initial_status["$svc"]="$st"
+    done <<< "$states_rows"
+    [ "${#initial_id[@]}" = 6 ] || { log "初查容器解析数量不为 6，停止自动启动"; exit 1; }
+
+    # 以首次启动前的状态确定联动（复用 direct_consumers）：待启动数据库当时仍在运行的直接消费者才进入新联动
+    for svc in $auto_order; do
+      [ "${initial_status[$svc]}" = "exited" ] || continue
+      to_start="${to_start:+$to_start }$svc"
+    done
+    for db in postgres neo4j milvus; do
+      contains_service "$db" $to_start || continue
+      cs=""
+      for c in $(direct_consumers "$db"); do
+        [ "${initial_status[$c]}" = "running" ] || continue
+        cs="${cs:+$cs,}$c"
+      done
+      [ -z "$cs" ] || link_args+=("$db=$cs")
+    done
+    if [ "${#link_args[@]}" -gt 0 ]; then
+      new_links=$($PYTHON_BIN -c 'import json,sys; d=dict(a.split("=",1) for a in sys.argv[1:]); print(json.dumps({k: v.split(",") for k,v in d.items()}))' "${link_args[@]}") \
+        || { log "联动名单编码失败"; exit 1; }
+    else
+      new_links='{}'
+    fi
+
+    # 需要启动时，首次 docker start 前整批核对六个原容器 ID/状态、镜像 ID、持久卷与五个宿主端口
+    if [ -n "$to_start" ]; then
+      $PYTHON_BIN "$MANIFEST_TOOL" precheck-autostart \
+        --snapshot "$RELEASES_DIR/$current" --env-file "$ENV_FILE" --project "$PROJECT" \
+        --expected-states "$states_json" || { log "自动启动前镜像/持久卷/状态预检失败，整批不启动"; exit 1; }
+      precheck_ports || { log "自动启动前五个宿主端口预检失败，整批不启动"; exit 1; }
+    fi
+
+    # 首次 docker start 前原子合并并保存有变化的名单；写入失败立即停止
+    merged_json=$($PYTHON_BIN "$MANIFEST_TOOL" pending-rebuilds --state "$STATE_FILE" --merge "$new_links") \
+      || { log "pending_dependency_rebuilds 合并写入失败，首次 docker start 前停止"; exit 1; }
+    link_rows=$($PYTHON_BIN -c 'import json,sys; [print(k + "|" + ",".join(v)) for k,v in json.loads(sys.argv[1]).items()]' "$merged_json") \
+      || { log "格式化联动名单日志失败，不启动容器"; exit 1; }
+    while IFS='|' read -r db consumers_csv; do
+      [ -n "$db" ] || continue
+      log "依赖联动（$db -> ${consumers_csv//,/ }）纳入后续替换与读库验证"
+    done <<< "$link_rows"
+    [ -z "$to_start" ] || log "待启动原容器（exited）：$to_start"
+
+    recheck_states() {  # recheck_states <已启动服务逗号串>：六容器 ID 与预期状态对照初查
+      local started_csv="$1" now
+      now=$($PYTHON_BIN "$MANIFEST_TOOL" dependency-containers \
+        --snapshot "$RELEASES_DIR/$current" --env-file "$ENV_FILE" --project "$PROJECT") || return 1
+      $PYTHON_BIN - "$states_json" "$now" "$started_csv" <<'PY'
+import json, sys
+before, now, started_csv = json.loads(sys.argv[1]), json.loads(sys.argv[2]), set(filter(None, sys.argv[3].split(",")))
+for svc, info in before.items():
+    if now[svc]["id"] != info["id"]:
+        raise SystemExit(f"{svc} 容器 ID 与初查不一致")
+    expected = "running" if svc in started_csv else info["status"]
+    if now[svc]["status"] != expected:
+        raise SystemExit(f"{svc} 容器状态与预期不一致（{info['status']} -> {now[svc]['status']}）")
+PY
+    }
+
+    start_original() {  # start_original <服务>：docker start 前再次确认仍是初查原 ID 且当前仍为 exited
+      local svc="$1" want_cid="${initial_id[$1]}" now_cid now_status
+      now_cid=$(compose ps --all -q "$svc") || { log "$svc 启动前容器查询失败"; return 1; }
+      [ "$now_cid" = "$want_cid" ] || { log "$svc 启动前容器 ID 与初查不符，拒绝启动"; return 1; }
+      now_status=$($DOCKER_BIN inspect --format '{{.State.Status}}' "$want_cid") || { log "$svc 启动前状态查询失败"; return 1; }
+      [ "$now_status" = "exited" ] || { log "$svc 启动前状态已为 ${now_status:-未知}（非 exited），外部启动不算本次结果，停止"; return 1; }
+      $DOCKER_BIN start "$want_cid" >/dev/null || { log "$svc docker start 命令失败"; return 1; }
+      log "已启动原容器：$svc（容器 ID $want_cid）"
+    }
+
+    # 第一批：启动已停止的数据库并等三个库 healthy，只在 wait_healthy 通过后记录健康时点
+    if [ -n "$to_start" ]; then
+      recheck_states "" || { log "第一条 docker start 前六个原容器 ID/状态与初查不一致，停止自动启动"; exit 1; }
+    fi
+    for svc in postgres neo4j milvus; do
+      contains_service "$svc" $to_start || continue
+      start_original "$svc" || { log "$svc 启动失败；已启动原容器：[${started_list:-无}]，联动名单保留，未创建发布快照"; exit 1; }
+      db_started+=("$svc"); started_list+="${started_list:+ }$svc"
+    done
+    if [ -n "$to_start" ]; then
+      wait_healthy postgres neo4j milvus || { log "启动第二批前三个数据库未全部健康；已启动原容器：[${started_list:-无}]，联动保留"; exit 1; }
+      for db in postgres neo4j milvus; do DB_HEALTHY_AFTER["$db"]=$(date -u '+%Y-%m-%dT%H:%M:%SZ'); done
+    fi
+
+    # 第二批：两批之间复核状态，再按 ID 启动已停止的后端与 Attu 并等这一组健康
+    for svc in metaweave nl2sql attu; do contains_service "$svc" $to_start && batch2_todo+="$svc "; done
+    if [ -n "$batch2_todo" ]; then
+      started_csv="${db_started[*]-}"; started_csv="${started_csv// /,}"
+      recheck_states "$started_csv" || { log "第二批启动前复核原容器 ID/状态失败，停止自动启动"; exit 1; }
+    fi
+    for svc in metaweave nl2sql attu; do
+      contains_service "$svc" $to_start || continue
+      start_original "$svc" || { log "$svc 第二批启动失败；已启动原容器：[${started_list:-无}]，联动名单：$merged_json"; exit 1; }
+      batch2_started+=("$svc"); started_list+="${started_list:+ }$svc"
+      case "$svc" in metaweave|nl2sql) started_backend=1 ;; esac
+    done
+    if [ -n "$to_start" ]; then
+      wait_healthy metaweave nl2sql attu || { log "第二批容器健康等待失败；已启动原容器：[${started_list:-无}]，联动名单：$merged_json"; exit 1; }
+    fi
+
+    # 无启动但有旧名单（或尚未记时点的联动库）：在进入快照/维护/替换前确认 healthy 并记时点
+    ensure_pending_db_health_times "$merged_json" \
+      || { log "联动名单数据库健康确认未通过，保留原版本与联动名单，停止发布"; exit 1; }
+
+    if [ "$started_backend" = 1 ]; then
+      if ! running_frontend=$(compose ps --status running -q frontend); then
+        log "查询 frontend 运行状态失败，停止自动启动，联动名单保留"; exit 1
+      fi
+      if [ -n "$running_frontend" ]; then
+        frontend_reload >/dev/null || { log "保留前端 Nginx 刷新失败，联动名单保留，停止发布"; exit 1; }
+        log "保留的前端已刷新 Nginx（本次启动了后端）"
+      fi
+    fi
+    [ -n "$started_list" ] && log "原容器启动与健康确认完成：[${started_list}]（尚未发布新版本）"
+
+    for db in "${!DB_HEALTHY_AFTER[@]}"; do healthy_args+=("$db=${DB_HEALTHY_AFTER[$db]}"); done
+    $PYTHON_BIN - "$merged_json" "${healthy_args[@]}" <<'PY'
+import json, sys
+merged = json.loads(sys.argv[1])
+healthy = {}
+for item in sys.argv[2:]:
+    db, _, ts = item.partition("=")
+    healthy[db] = ts
+print(json.dumps({"pending": merged, "healthy_after": healthy}, ensure_ascii=False, sort_keys=True))
+PY
+  )
 }
 
 up_batch() {
@@ -942,19 +1134,24 @@ release_without_replacement() {  # release_without_replacement <release_id> <cur
   return 0
 }
 
-validate_rebuilt_reads() {  # validate_rebuilt_reads <本轮重建的服务...>；也覆盖手工恢复后交接来的数据库
-  # 消费者在本次切换中都已重建：读取由新进程发出，在开放入口之前完成。
-  local db consumer handed
+validate_rebuilt_reads() {  # validate_rebuilt_reads <本轮重建的服务...>；也覆盖交接库与依赖联动名单（db, consumer 去重）
+  local db consumer handed deps_json pending_pairs
+  deps_json=$($PYTHON_BIN "$MANIFEST_TOOL" pending-rebuilds --state "$STATE_FILE") \
+    || { log "读取依赖联动名单失败，拒绝跳过读库验证"; return 1; }
+  pending_pairs=$($PYTHON_BIN -c 'import json,sys; d=json.loads(sys.argv[1]); print(" ".join(f"{k}:{c}" for k,v in d.items() for c in v))' "$deps_json") \
+    || { log "展开依赖联动对失败，拒绝跳过读库验证"; return 1; }
   handed="$(state_get handed_over_databases)"; handed="${handed//,/ }"
   for db in $DATABASES; do
-    contains_service "$db" "$@" || contains_service "$db" $handed || continue
     while read -r consumer; do
       [ -n "$consumer" ] || continue
       contains_service "$consumer" "$@" || continue
+      contains_service "$db" "$@" || contains_service "$db" $handed || contains_service "$db:$consumer" $pending_pairs || continue
       case "$db/$consumer" in
         milvus/attu) prepare_attu_baseline || return 1 ;;
       esac
-      dependency_read "$db" "$consumer" 60 "${DB_HEALTHY_AFTER[$db]}" rebuilt || return 1
+      dependency_read "$db" "$consumer" 60 "${DB_HEALTHY_AFTER[$db]:-}" rebuilt || {
+        log "$db / $consumer 重建后依赖读取未通过（rebuilt）"; return 1
+      }
     done < <(direct_consumers "$db")
   done
 }
@@ -987,7 +1184,7 @@ drifted_apps() {  # drifted_apps <release_id>：运行身份与该快照不符�
 }
 
 recover_current() {  # recover_current <current> <previous> <operation> [返回码] [验收失败时并入恢复列表的服务...]
-  local current="$1" previous="$2" operation="$3" started handed db
+  local current="$1" previous="$2" operation="$3" started handed db deps_now deps_covered
   local -a selected=()
   log "$operation 失败：按 current=$current 恢复"
   use_formal_app_config
@@ -995,6 +1192,8 @@ recover_current() {  # recover_current <current> <previous> <operation> [返回�
   precheck_ports || return 1
   started=$(state_get started_services)
   mapfile -t selected < <(recovery_services "$started")
+  deps_now=$($PYTHON_BIN "$MANIFEST_TOOL" pending-rebuilds --state "$STATE_FILE") || return 1
+  deps_covered=$($PYTHON_BIN -c 'import json,sys; m=json.loads(sys.argv[1]); sel=set(sys.argv[2].split()); print(1 if all(c in sel for v in m.values() for c in v) else 0)' "$deps_now" "${selected[*]-}")
   local -a skip=()
   for selected_service in "${selected[@]}"; do
     case "$selected_service" in postgres|neo4j|milvus|attu) skip+=("$selected_service") ;; esac
@@ -1018,6 +1217,7 @@ recover_current() {  # recover_current <current> <previous> <operation> [返回�
       prepare_neo4j_plugin "$current" check || return 1
     fi
     bring_up_services "$current" "${selected[@]}" || return 1
+    ensure_pending_db_health_times "$deps_now" || return 1
     validate_rebuilt_reads "${selected[@]}" || return 1
   fi
   if ! apps_smoke maintenance || ! undrain || ! apps_smoke public; then
@@ -1031,7 +1231,12 @@ recover_current() {  # recover_current <current> <previous> <operation> [返回�
     return 1
   fi
   verify_running_images "$current" || return 1
-  state_write ready "$current" "$previous" "$operation 失败已恢复" --clear-pending || return 1
+  if [ "$deps_covered" = 1 ]; then
+    state_write ready "$current" "$previous" "$operation 失败已恢复" --clear-pending --clear-rebuilds || return 1
+  else
+    state_write ready "$current" "$previous" "$operation 失败已恢复" --clear-pending || return 1
+    [ "$deps_now" = "{}" ] || log "依赖联动名单未在本次恢复中全部替换验证，已保留名单；恢复到 ready 后请重跑普通发布"
+  fi
   cleanup_candidate_app_config
   rm -f "$STATE_DIR/.attu-milvus-baseline.json"
   log "原版本已恢复：current=$current"
@@ -1041,6 +1246,7 @@ recover_current() {  # recover_current <current> <previous> <operation> [返回�
 cmd_release() {
   local rid="$1" phase current previous changes="" config_changed=0
   local candidate_plan="" diff="" svc app action image frontend_target="" frontend_state reason
+  local candidate_compose="" deps_json="{}" autostart_json="" consumers_csv link_apps db ts healthy_rows diff_rows deps_rows
   local -a replace=() plan=()
   local -A config_change=()
   phase=$(state_get phase); current=$(state_get current); previous=$(state_get previous)
@@ -1051,18 +1257,29 @@ cmd_release() {
   check_candidate_app_config "$rid"
   check_release_snapshot "$current" || return 1
   candidate_plan=$(check_candidate "$rid" "$current") || return 1
-  verify_running_backends "$current" || return 1
+  deps_json=$($PYTHON_BIN "$MANIFEST_TOOL" pending-rebuilds --state "$STATE_FILE") \
+    || die "pending_dependency_rebuilds 字段无效：修正状态前不启动或替换容器（$STATE_FILE）"
+  candidate_compose="$COMPOSE_FILE"
   diff=$(compose_diff "$current") || return 1
+  autostart_json=$(auto_start_stopped "$current") \
+    || { log "前置容器启动或联动健康准备未完成：未创建本次发布快照，已启动的原容器保持运行"; return 1; }
+  deps_json=$($PYTHON_BIN -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1])["pending"], ensure_ascii=False, sort_keys=True))' "$autostart_json") \
+    || { log "解析自动启动合并名单失败，拒绝发布"; return 1; }
+  healthy_rows=$($PYTHON_BIN -c 'import json,sys; [print(k + "=" + v) for k,v in json.loads(sys.argv[1]).get("healthy_after", {}).items()]' "$autostart_json") \
+    || { log "解析自动启动健康时点名单失败，拒绝发布"; return 1; }
+  while IFS='=' read -r db ts; do
+    [ -n "$db" ] || continue
+    DB_HEALTHY_AFTER["$db"]="$ts"
+  done <<< "$healthy_rows"
+  COMPOSE_FILE="$candidate_compose"
+  verify_running_backends "$current" || return 1
+  diff_rows=$(DIFF_JSON="$diff" $PYTHON_BIN -c 'import json,os; [print(k + chr(9) + "；".join(v)) for k,v in json.loads(os.environ["DIFF_JSON"])["changed"].items()]') \
+    || { log "解析 Compose 差异列表失败，拒绝继续"; return 1; }
   while IFS=$'\t' read -r svc reason; do
     [ -n "$svc" ] || continue
     replace+=("$svc")
     plan+=("$svc：Compose 或挂载文件变化（$reason）")
-  done < <(DIFF_JSON="$diff" $PYTHON_BIN - <<'PY'
-import json, os
-for service, reasons in json.loads(os.environ["DIFF_JSON"])["changed"].items():
-    print(service + "\t" + "；".join(reasons))
-PY
-  )
+  done <<< "$diff_rows"
   snapshot_release "$rid" || return 1
   load_release_snapshot "$rid" || return 1
   check_raw_env_format "$RELEASES_DIR/$current/compose.yaml" || return 1
@@ -1103,6 +1320,17 @@ PY
       plan+=("frontend：容器保留")
     fi
   fi
+  deps_rows=$($PYTHON_BIN -c 'import json,sys; [print(k + " " + ",".join(v)) for k,v in json.loads(sys.argv[1]).items()]' "$deps_json") \
+    || { log "展开依赖联动到替换列表失败，拒绝无验证发布"; return 1; }
+  while IFS=' ' read -r db consumers_csv; do
+    [ -n "$db" ] || continue
+    IFS=',' read -r -a link_apps <<< "$consumers_csv"
+    for app in "${link_apps[@]}"; do
+      [ -n "$app" ] || continue
+      contains_service "$app" "${replace[@]}" || replace+=("$app")
+    done
+    log "计划依赖联动：$db -> ${consumers_csv//,/ }（纳入替换与读取验证）"
+  done <<< "$deps_rows"
   local entry
   for entry in "${plan[@]}"; do log "计划 $entry"; done
   use_candidate_app_config
@@ -1120,7 +1348,7 @@ PY
   # 切回 current 快照的加载也会拒绝发布，是采集 Attu 基线之前的最后一道核验；此后才做带副作用的采集，再开始变更
   load_release_snapshot "$current" || return 1
   use_formal_app_config
-  prepare_retained_attu || return 1
+  prepare_retained_attu "$CANDIDATE_APP_CONFIG_DIR/metaweave.env" || return 1
   link_attu_when_baseline_empty replace || return 1
   state_write deploying "$current" "$previous" "release $rid" --fresh-services
   local ok=1
@@ -1149,7 +1377,7 @@ PY
   if [ "$ok" = 0 ]; then
     recover_current "$current" "$previous" "release $rid" || return 1
   fi
-  state_write ready "$rid" "$current" "release $rid" --clear-pending
+  state_write ready "$rid" "$current" "release $rid" --clear-pending --clear-rebuilds
   cleanup_candidate_app_config
   rm -f "$STATE_DIR/.attu-milvus-baseline.json"
   while IFS= read -r line; do [ -n "$line" ] && log "配置变更 $line"; done <<< "$changes"
@@ -1160,10 +1388,21 @@ PY
 
 cmd_rollback() {
   local rid="$1" phase current previous pending started diff="" svc reason app image frontend_target="" frontend_state
+  local deps_json="{}" diff_rows="" img_rows=""
   local -a replace=() drifted=()
   phase=$(state_get phase); current=$(state_get current); previous=$(state_get previous)
+  deps_json=$($PYTHON_BIN "$MANIFEST_TOOL" pending-rebuilds --state "$STATE_FILE") \
+    || die "pending_dependency_rebuilds 字段无效，拒绝回退（未改写配置、状态或容器）"
   [ "$rid" = "$current" ] || { [ -n "$previous" ] && [ "$rid" = "$previous" ]; } \
     || die "rollback 目标必须是 current($current) 或 previous($previous)（§7.3.1）"
+  if [ "$deps_json" != "{}" ]; then
+    if [ "$rid" != "$current" ]; then
+      die "存在未完成的依赖联动名单（pending_dependency_rebuilds）：禁止回退 previous；请先恢复 current 并完整重跑普通发布"
+    fi
+    if [ "$phase" = ready ] && ! state_has_started && [ -z "$(state_get pending_config_release_id)" ] && [ ! -e "$CONTROL_DIR/maintenance" ]; then
+      die "存在未完成的依赖联动名单（pending_dependency_rebuilds）：请完整重跑普通发布自动补齐，不能用同版本回退替代"
+    fi
+  fi
   if [ "$rid" != "$current" ] && state_has_started; then
     die "存在 started_services：先执行 rollback $current 恢复原当前版本，再回退 previous"
   fi
@@ -1187,6 +1426,7 @@ cmd_rollback() {
       undrain || return 1
       verify_current_release "$current" || return 1
       state_write ready "$current" "$previous" "rollback $current（空切换记录已清除）" --clear-pending || return 1
+      [ "$deps_json" = "{}" ] || log "依赖联动名单仍保留：恢复到 ready 后请重跑普通发布"
     fi
   elif [ "$rid" = "$current" ] && [ "$phase" != ready ]; then
     load_release_snapshot "$current" || return 1
@@ -1199,8 +1439,13 @@ cmd_rollback() {
       return 1
     fi
     if verify_current_release "$rid"; then
-      log "rollback 同版本核验通过，引用不变"
-      [ -z "$pending" ] || state_write ready "$current" "$previous" "rollback $current" --clear-pending
+      if [ "$deps_json" != "{}" ]; then
+        [ -z "$pending" ] || state_write ready "$current" "$previous" "rollback $current（仅恢复正式配置）" --clear-pending || return 1
+        log "仅恢复并核对了正式配置；依赖联动名单仍保留未完成，请完整重跑普通发布补齐（联动未完成）"
+      else
+        log "rollback 同版本核验通过，引用不变"
+        [ -z "$pending" ] || state_write ready "$current" "$previous" "rollback $current" --clear-pending || return 1
+      fi
       return 0
     fi
     state_write recovery_required "$current" "$previous" "rollback $rid 现场不符，准备恢复"
@@ -1221,28 +1466,30 @@ cmd_rollback() {
     load_release_snapshot "$rid" || return 1
     check_raw_env_format "$COMPOSE_FILE" || return 1
     diff=$(compose_diff "$current") || return 1
-    while IFS=$'\t' read -r svc reason; do
-      [ -n "$svc" ] || continue
-      replace+=("$svc")
-      log "计划 $svc：目标快照 Compose 或挂载文件变化（$reason）"
-    done < <(DIFF_JSON="$diff" $PYTHON_BIN - <<'PY'
+    diff_rows=$(DIFF_JSON="$diff" $PYTHON_BIN - <<'PY'
 import json, os
 for service, reasons in json.loads(os.environ["DIFF_JSON"])["changed"].items():
     print(service + "\t" + "；".join(reasons))
 PY
-    )
-    while read -r app; do
-      [ -n "$app" ] || continue
-      contains_service "$app" "${replace[@]}" || replace+=("$app")
-      log "计划 $app：目标快照镜像变化"
-    done < <($PYTHON_BIN - "$RELEASES_DIR/$current/manifest.json" "$RELEASES_DIR/$rid/manifest.json" <<'PY'
+    ) || { log "解析回退 Compose 差异失败，拒绝继续"; return 1; }
+    while IFS=$'\t' read -r svc reason; do
+      [ -n "$svc" ] || continue
+      replace+=("$svc")
+      log "计划 $svc：目标快照 Compose 或挂载文件变化（$reason）"
+    done <<< "$diff_rows"
+    img_rows=$($PYTHON_BIN - "$RELEASES_DIR/$current/manifest.json" "$RELEASES_DIR/$rid/manifest.json" <<'PY'
 import json, sys
 before, after = (json.load(open(path))["applications"] for path in sys.argv[1:])
 for app in ("metaweave", "nl2sql", "frontend"):
     if any(before[app].get(key) != after[app].get(key) for key in ("image", "image_id")):
         print(app)
 PY
-    )
+    ) || { log "计算回退镜像变化失败，拒绝继续"; return 1; }
+    while read -r app; do
+      [ -n "$app" ] || continue
+      contains_service "$app" "${replace[@]}" || replace+=("$app")
+      log "计划 $app：目标快照镜像变化"
+    done <<< "$img_rows"
     frontend_target=$($PYTHON_BIN - "$RELEASES_DIR/$rid/manifest.json" <<'PY'
 import json, sys
 print(json.load(open(sys.argv[1]))["applications"]["frontend"]["image"])

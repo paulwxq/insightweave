@@ -286,14 +286,14 @@ curl --noproxy '*' -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18080/  
 
 | 类别 | 条件 |
 | --- | --- |
-| **必要**。正常 release 的这些检查在排空和替换容器之前拒绝；Runner 离线时分不到执行机，会长时间排队。检查和构建期间仍可能产生候选镜像、临时容器、快照或缓存，所以不据此保证本机资源没有变化，失败后以现场为准 | Docker Desktop 的 Linux 引擎就绪，`iw-runner` 能通过既定的 Docker context 访问它；本机 Runner 在线；`phase` 为 `ready`，没有维护标记和待恢复的配置发布，当前版本的可信快照可用；`postgres`、`neo4j`、`milvus`、`attu` 四个基础服务和 `metaweave`、`nl2sql` 两个后端在运行并通过预检，两个后端容器的实际镜像是 `current` 清单记录的镜像（doc 17） |
+| **必要**。正常 release 的这些检查在排空和替换容器之前拒绝；Runner 离线时分不到执行机，会长时间排队。检查和构建期间仍可能产生候选镜像、临时容器、快照或缓存，所以不据此保证本机资源没有变化，失败后以现场为准 | Docker Desktop 的 Linux 引擎就绪，`iw-runner` 能通过既定的 Docker context 访问它；本机 Runner 在线；`phase` 为 `ready`，没有维护标记、`pending_config_release_id` 或格式非法的 `pending_dependency_rebuilds`，当前版本的可信快照可用；候选与基线通过 Compose 禁止项核对。六个原容器（`postgres`、`neo4j`、`milvus`、`attu`、`metaweave`、`nl2sql`）须各唯一存在且状态为 `running` 或 `exited`：本次执行的 `deploy.sh`（自动发布取待发布源码检出的脚本）含 Doc 18.2 时，`exited` 原容器由普通发布在锁内按 ID 自动启动，不再要求启动前全部运行，也不要求此前的 `current` 已含该改动；若本次执行的仍是未含 Doc 18.2 的旧脚本，仍要求四个基础服务和两个后端已运行。启动后预检通过、后端镜像与 `current` 清单一致（doc 17），镜像/持久卷异常、非法状态与五端口冲突在启动前拒绝 |
 | **推荐** | 七个项目容器都健康运行，站点返回 200，没有未结束的运行 |
 
 - 镜像是构建产物，没有"启动"一说。`frontend` 没在运行不是普通新版本发布的硬性前提，发布会按目标版本保留或启动它。
 - **doc 17 起按构建输入摘要决定构建范围，Doc 17.1 起七个服务按实际差异决定替换范围**（[doc 17.1](../docs/17.1_七服务按变更发布修订方案.md)）：与 `current` 摘要相同的应用沿用镜像，只构建有变化的应用；常规服务 Compose 与相对路径挂载文件变化按服务重建，数据库按实测联动表保留或重建消费者。服务集合、基础服务镜像、现有持久卷换绑和现有网络定义变化仍须独立维护。按 doc 16 登记的旧快照没有摘要，第一次发布会构建三个应用。
 - **发布会读取生产配置目录的独立文件（doc 18；真机阶段 5 切换后生效）。** Runner 的 `.env` 提供 `INSIGHTWEAVE_PROD_CONFIG_ROOT`（本机 `/opt/projects/insightweave/deploy/env/production`，绝对路径）和 `INSIGHTWEAVE_ENV_SYNC_PYTHON`；发布时读取该目录的 `metaweave.env`、`nl2sql.env` 及 `overrides/metaweave.env`、`overrides/nl2sql.env`（合并生成两个后端的候选 env，override 同名优先）和 `frontend.env`（两个 API 地址经 `validateApiBaseUrl` 校验后作为构建参数进入前端镜像）。不读取开发工作区 `.env`、`frontend/.env.docker.local` 或 runtime 的旧 `config/overrides/`。合并前只核对这五份文件对 `iw-runner` 可读（`sudo -u iw-runner test -r <文件>`，权限为 `paul:iw-runner`、`0640`）。需要确认某个取值时只读那一个字段，不打印值。读不到或校验失败时发布会在测试与构建之前停止，不替换容器。阶段 5 尚未在现场完成前，以现场实际运行的新旧提交为准。详见部署手册「修改配置」。
 - 其他项目的停止容器不需要启动。
-- 只启动 Docker Desktop 不会让发布脚本恢复整套已停止的服务。容器没有自己起来时先报告，由维护者决定怎么恢复；自动启动设置不是必须开启的功能。
+- `ready` 只反映部署记录，仍需核对现场容器、端口和维护标记。只打开 Docker Desktop 不会启动容器；本次执行的 `deploy.sh` 含 Doc 18.2 时普通 `release` 会自动按 ID 启动仍为 `exited` 的原容器并完成联动替换（取决于本次脚本，不要求前一 `current` 版本含该改动），回退和手工维护入口不自动启动。`pending_dependency_rebuilds` 与 `pending_config_release_id` 分开：前者非空且合法时普通发布自动补齐，不要求手工清空；后者非空必须先恢复。容器缺失、重复、`paused`/`created`/`dead` 等状态异常、卷/镜像/端口异常时，自动启动前仍拒绝，按异常分流处理。
 - 必要条件不满足时不要自行 `compose up`、`bootstrap`、`prune` 或重启引擎。报告，等维护者决定。
 
 完整说明见[部署手册](README.md)的"日常自动发布前置条件"一节。
@@ -385,7 +385,8 @@ doc 16 起 `deployment.json` 还可能有 `pending_config_release_id`：非空�
 | 核验拒绝 | 私有 verify 日志里的 `VERIFY_REJECTED` | 参数、身份或证据不符 | 不重跑。把日志交给维护者，查明原因 |
 | 接口限流 | 私有 verify 日志里的 `VERIFY_UNAVAILABLE` 和 `API rate limit` | 不带身份的公开查询达到了限额（托管 Runner 的出口 IP 与别人共用） | 等日志给出的重置时间过去（`date -d @<x-ratelimit-reset的值>`），核对现场和来源后，完整重跑这个私有运行一次。没有自动等待，也没有自动重试；再次被限流就停下报告 |
 | 网络或其他无法确认的原因 | `VERIFY_UNAVAILABLE`，但不是限流 | 查询失败。不是过期，也不是身份不合法 | 查明原因后完整重跑私有运行 |
-| release 失败、取消或中断 | 私有运行的 release job；本机的 `deployment.json` 和容器 | 可能停在部署中途。现场可能已经变了，也可能没动 | 先看现场的 `phase`、维护标记、容器和站点。`ready` 且来源仍有效时可以重跑；`deploying` 或 `recovery_required` 时按部署手册的恢复程序处理，需要维护者授权 |
+| release 失败、取消或中断 | 私有运行的 release job；本机的 `deployment.json` 和容器 | 可能停在部署中途。现场可能已经变了，也可能没动；`ready` 只表示部署记录 | 先看现场的 `phase`、维护标记、容器、端口和站点。`ready` 且现场无维护标记、无 `pending_config_release_id`、来源仍有效时可以完整重跑普通发布：仍 `exited` 的原容器只启动一次，`pending_dependency_rebuilds` 中的联动由普通发布自动补齐并清除，不要求手工改状态。`deploying` 或 `recovery_required` 时按部署手册的恢复程序处理，需要维护者授权 |
+| `pending_dependency_rebuilds` 非空或回退被拒绝 | `deployment.json`、rollback/release 日志 | 上次数据库停止启动后还有依赖应用未完成替换/读库验证；或名单格式非法 | 格式合法时经授权完整重跑普通发布即可自动补齐：即使全部容器已在运行，普通发布也会在维护/替换前先等名单库健康，成功后清除；部分恢复保留整份名单。`rollback previous` 在名单清空前拒绝；`rollback current` 在 `ready` 且无其他待恢复事项时也拒绝（请走普通发布而非手工删名单）；若 `ready` 同时有 `pending_config_release_id`，`rollback current` 只恢复正式配置并清除配置待恢复 ID、保留联动名单，日志写明“仅恢复…请重跑普通发布”而不报同版本核验通过；中断/维护标记等需恢复现场允许恢复 `current`。格式非法时保留原状态，不手工强行清空 |
 | finalize 失败 | finalize job 的断言 | 本次运行没有被授权，或 release 没有输出 `deployed` | 不代表一定没有部署。按上一行核对现场，不自动补账 |
 | release 中断后 `pending_config_release_id` 非空 | `deployment.json` | 更新正式配置时被打断（doc 16） | 需要维护者授权：核实后执行 `deploy.sh rollback <current>`，它先恢复配置备份，再恢复当前版本。不手工删除被引用的 `.pending/` 目录 |
 | release 日志出现 `Compose 定义比较未通过` | 私有运行的 release 日志；现场 `ready`、`current` 未变、容器未动 | 候选改变服务集合、基础服务镜像、现有持久卷或现有网络定义，普通发布不处理（Doc 17.1） | 发布保留原 `current`，重跑会遇到同一差异。常规服务配置和挂载文件按服务发布；被禁止的差异须走单独授权的维护方案，误合并时提纠正 PR |
@@ -442,7 +443,7 @@ gh run view <候选的私有运行ID> --repo $PRIV --log | grep -E 'SOURCE_SHA:|
 
 - 回退之后默认保持通知停用，由维护者决定何时恢复。暂停期间完成的 CI 不保证补发。
 - 现场是 `deploying`、`recovery_required` 或状态不明时，先核实再处理。不删除数据卷，不强行放开维护状态。
-- 七个容器全部停止但仍存在时，按[恢复本次维护前的服务](README.md#4-恢复本次维护前的服务)的顺序启动原容器。七个容器已被删除且原数据卷仍在时，经授权按[整套容器被删除后的恢复步骤](README.md#七个容器被删除后恢复当前版本)恢复 `current`。验收通过后再继续发布。
+- 七个容器全部停止但仍存在时，先确认维护者意图：经授权的普通 `release`（本次执行的 `deploy.sh` 含 Doc 18.2，自动发布用待发布源码检出的脚本）会自动启动六个 `exited` 原容器并完成发布验收；手工维护暂停后的恢复、回退或本次执行旧版脚本时，按[恢复本次维护前的服务](README.md#4-恢复本次维护前的服务)的顺序启动原容器。七个容器已被删除且原数据卷仍在时，经授权按[整套容器被删除后的恢复步骤](README.md#七个容器被删除后恢复当前版本)恢复 `current`（Doc 18.2 不为自动启动新增这类恢复）。
 - 自动恢复受阻且维护者已按 `current` 手工恢复单个数据库时，保持自动发布暂停和维护标记。手工恢复这一步在部署锁内完成（锁内固定 `current` 快照、原项目名、已核验镜像、正式配置和原数据卷）。**先释放这把外层锁，再执行 `deploy.sh handoff <postgres|neo4j|milvus>`**：脚本和其余命令一样，启动时自行取部署锁并重查状态，外层仍持锁时它会以“另一发布进程持有锁”退出，所以不能在同一把锁内调用。`handoff` 核对镜像、实际卷和健康，并在应用网络上用独立检查器确认数据库可读（不经过接下来要重建的旧业务进程），原子移除该服务、并入它的全部直接消费者并记下被交接的数据库，保留其他待恢复服务、版本引用、配置待恢复记录和维护标记。`handoff` 退出后再执行 `rollback <current>`（同样自行取锁），它不重建已手工恢复的数据库，并在开放入口前由新消费者读取该数据库，读通过才回到 `ready`；存在 `started_services` 时不得直接回退 previous。
 - 不新增调度、账本或自动补发机制。
 

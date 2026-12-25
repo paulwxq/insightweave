@@ -461,7 +461,7 @@ ci.sh/deploy.sh 继续从源码 checkout 计算 SHA；APP_GIT_SHA、候选和快
 
 沿用 deploy.sh、release_manifest.py、init_platform.py、smoke.py 和运行时门闩，保留候选/镜像身份/配置哈希核验、上游与端口预检、配置检查、排空、两阶段冒烟、current/previous、recovery_required 及可信快照回退。
 
-日常自动发布前，Docker Desktop 的 Linux 引擎须就绪且 iw-runner 可访问，本机 Runner 在线；已有部署须为 ready、无维护标记，四个基础服务和两个后端须运行并通过既有预检。镜像没有“启动状态”，前端提前运行也不是普通新版本发布的硬性条件。仅启动 Docker Desktop 不会使发布脚本自动恢复整套已停止的服务；自动启动设置并非强制要求，完整前置条件见 [部署手册](../deploy/README.md#日常自动发布前置条件)。
+日常自动发布前，Docker Desktop 的 Linux 引擎须就绪且 iw-runner 可访问，本机 Runner 在线；已有部署须为 ready、无维护标记、无 `pending_config_release_id`（Doc 18.2 的 `pending_dependency_rebuilds` 非空且合法时由普通发布自动补齐）。镜像没有“启动状态”，前端提前运行也不是普通新版本发布的硬性条件。仅打开 Docker Desktop 不会启动容器，也不改 Docker 重启策略；普通自动发布执行待发布源码检出里的 `deploy.sh`（手动发布执行运维检出的脚本）。[Doc 18.2](18.2_发布时自动启动已停止的Compose容器方案.md)（能否自动启动以本次执行的 deploy.sh 是否含 Doc 18.2 为准，真机结果以实际发布验收为准）使本次执行的 `deploy.sh` 在部署锁内核对 Compose 禁止项、六个原容器 ID/状态/镜像/持久卷与五个端口后，只对仍为 `exited` 的原容器按 ID `docker start` 并分批等健康（回退和手工恢复入口不自动启动数据库），随后沿用既有预检、排空、按需替换、依赖读取与冒烟；能否自动启动取决于本次脚本，不要求此前 `current` 版本已含 Doc 18.2。本次执行的脚本未含 Doc 18.2 时仍要求四个基础服务和两个后端先运行，完整前置条件见 [部署手册](../deploy/README.md#日常自动发布前置条件)。
 
 本地 state/.lock 继续由 deploy.sh 获取；外层入口不能持有同一非重入锁再调用脚本。WSL 继续要求 iw-runner 能执行 Windows PowerShell 端口检查。不得绕过预检直接 compose up，不删除数据库卷或恢复未知现场。
 
