@@ -27,6 +27,7 @@ def args(**changes):
         "project": "test",
         "database": "neo4j",
         "consumer": "nl2sql",
+        "milvus_database": "project_vectors",
         "timeout": 60,
         "healthy_after": "2026-12-02T09:20:04+00:00",
         "baseline": "",
@@ -476,7 +477,7 @@ def test_attu_baseline_is_prepared_through_node_in_the_attu_container(module, mo
     connect, names = calls
     assert {service_exercised(connect), service_exercised(names)} == {"attu"}
     assert connect[-5] == "POST" and connect[-4] == "http://127.0.0.1:3000/api/v1/milvus/connect"
-    assert json.loads(connect[-2]) == {"address": "milvus:19530", "username": "", "password": "", "database": "metaweave"}
+    assert json.loads(connect[-2]) == {"address": "milvus:19530", "username": "", "password": "", "database": "project_vectors"}
     assert json.loads(baseline.read_text()) == {"client_id": "cid", "names": ["known"]}
 
 
@@ -490,7 +491,7 @@ def test_prepare_attu_reports_whether_the_old_connection_is_proven(module, monke
         ),
     )
     baseline = tmp_path / "attu.json"
-    assert module.main(["prepare-attu", *CLI, "--baseline", str(baseline)]) == 0
+    assert module.main(["prepare-attu", *CLI, "--baseline", str(baseline), "--milvus-database", "project_vectors"]) == 0
     assert capsys.readouterr().out.strip() == state and baseline.exists()
 
 
@@ -503,6 +504,16 @@ def test_attu_baseline_still_requires_a_successful_connect_and_read(module, monk
     with pytest.raises(ValueError):
         module.prepare_attu(args(database="milvus", consumer="attu", baseline=str(baseline), healthy_after=""))
     assert not baseline.exists() and len(calls) == 1
+
+
+def test_prepare_attu_rejects_a_missing_database_before_connecting(module, monkeypatch, tmp_path):
+    def unexpected_request(*_args, **_kwargs):
+        pytest.fail("开始连接之前应确认 Milvus 库名")
+
+    monkeypatch.setattr(module, "request", unexpected_request)
+    baseline = tmp_path / "attu.json"
+    assert module.main(["prepare-attu", *CLI, "--baseline", str(baseline)]) == 1
+    assert not baseline.exists()
 
 
 def test_metaweave_uses_its_container_client_for_rebuilt_dependencies(module, monkeypatch):

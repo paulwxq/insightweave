@@ -39,6 +39,49 @@ LOG="$DEPLOY_LOG"
 echo "docker $*" >> "$LOG"
 [ "$1" = "--context" ] && shift 2
 ALL="$*"
+_svc_of_cid() {
+  local cid="$1" s
+  for s in postgres neo4j milvus metaweave nl2sql attu frontend; do
+    case "$cid" in *-"$s") printf '%s' "$s"; return 0 ;; esac
+  done
+  printf '%s' "${cid##*-}"
+}
+if [ -n "${DEPLOY_STOPPED_SERVICES:-}${DEPLOY_STOPPED_SERVICE:-}" ] && [ ! -f "$DEPLOY_ROOT/.stopped-set" ]; then
+  printf '%s %s\n' "${DEPLOY_STOPPED_SERVICE:-}" "${DEPLOY_STOPPED_SERVICES:-}" > "$DEPLOY_ROOT/.stopped-set"
+fi
+_initially_stopped() {
+  local svc="$1"
+  if [ -f "$DEPLOY_ROOT/.stopped-set" ]; then
+    grep -qw "$svc" "$DEPLOY_ROOT/.stopped-set"
+    return $?
+  fi
+  return 1
+}
+_svc_status() {
+  local svc="$1" pair
+  if [ -n "${DEPLOY_STATUS_MAP:-}" ]; then
+    IFS=',' read -r -a _pairs <<< "$DEPLOY_STATUS_MAP"
+    for pair in "${_pairs[@]}"; do
+      case "$pair" in
+        "$svc="*)
+          if [ ! -f "$DEPLOY_ROOT/.started-$svc" ] && [ ! -f "$DEPLOY_ROOT/.live-$svc" ]; then
+            printf '%s' "${pair#*=}"; return 0
+          fi ;;
+      esac
+    done
+  fi
+  if _initially_stopped "$svc" && [ ! -f "$DEPLOY_ROOT/.started-$svc" ] && [ ! -f "$DEPLOY_ROOT/.live-$svc" ]; then
+    printf 'exited'
+  else
+    printf 'running'
+  fi
+}
+_is_absent_svc() {
+  local svc="$1"
+  { [ ! -f "$DEPLOY_ROOT/.live-$svc" ] && [ ! -f "$DEPLOY_ROOT/.started-$svc" ]; } || return 1
+  { [ -n "${DEPLOY_ABSENT_SERVICE:-}" ] && [ "$DEPLOY_ABSENT_SERVICE" = "$svc" ]; } \
+    || [[ " ${DEPLOY_ABSENT_SERVICES:-} " == *" $svc "* ]]
+}
 case "$1" in
   ps)
     [ "$DEPLOY_PORT_QUERY_FAIL" = 1 ] && exit 8
@@ -60,25 +103,47 @@ case "$1" in
 import json, os
 ports = {"frontend": {"80/tcp": 18080}, "attu": {"3000/tcp": 3000},
          "neo4j": {"7474/tcp": 7474, "7687/tcp": 7687}, "postgres": {"5432/tcp": 6432}}
+conflict_port = os.environ.get("DEPLOY_PORT_CONFLICT_PORT")
 for service, mappings in ports.items():
     project = "other-project" if service == "postgres" and os.environ.get("DEPLOY_PORT_CONFLICT") else "insightweave-local"
-    if service == "postgres" and os.environ.get("DEPLOY_PORT_WRONG_SERVICE"): service = "frontend"
-    print(json.dumps({"running": True, "project": project, "service": service,
-                      "ports": {key: [{"HostIp": "127.0.0.1", "HostPort": str(value)}] for key, value in mappings.items()}}))
+    svc_out = "frontend" if (service == "postgres" and os.environ.get("DEPLOY_PORT_WRONG_SERVICE")) else service
+    items = sorted(mappings.items(), key=lambda kv: 0 if conflict_port and str(kv[1]) == conflict_port else 1)
+    if conflict_port in [str(v) for v in mappings.values()]:
+        project = "other-project"
+    print(json.dumps({"running": True, "project": project, "service": svc_out,
+                      "ports": {k: [{"HostIp": "127.0.0.1", "HostPort": str(v)}] for k, v in items}}))
 PY
       exit 0
     fi
     if [[ "$3" == *'{{range .Mounts}}{{.Type}}|'* ]]; then
-      echo "${DEPLOY_NAMED_MOUNTS:-volume|insightweave-local_neo4j-plugins|/plugins;}"; exit 0
+      if [ -n "${DEPLOY_WRONG_MOUNTS_SERVICE:-}" ] && [[ "$4" == *-"$DEPLOY_WRONG_MOUNTS_SERVICE" ]]; then
+        echo "volume|wrong-volume|/wrong-target;"; exit 0
+      fi
+      echo "${DEPLOY_NAMED_MOUNTS:-volume|insightweave-local_pg-data|/var/lib/postgresql;volume|insightweave-local_neo4j-data|/data;volume|insightweave-local_neo4j-logs|/logs;volume|insightweave-local_neo4j-plugins|/plugins;volume|insightweave-local_milvus-data|/var/lib/milvus;volume|insightweave-local_metaweave-output|/app/metaweave/output;volume|insightweave-local_metaweave-logs|/app/metaweave/logs;volume|insightweave-local_nl2sql-workspace|/app/nl2sql/var/db_deepagent;volume|insightweave-local_nl2sql-logs|/app/nl2sql/logs;}"; exit 0
     fi
     if [[ "$3" == *".Mounts"* ]]; then
       echo "${DEPLOY_PLUGIN_MOUNT:-volume:insightweave-local_neo4j-plugins}"; exit 0
     fi
+    if [ "$3" = "{{json .Config.Labels}}" ]; then
+      svc=$(_svc_of_cid "$4")
+      printf '{"com.docker.compose.project":"%s","com.docker.compose.service":"%s"}\n' \
+        "${DEPLOY_LABEL_PROJECT:-insightweave-local}" "${DEPLOY_LABEL_SERVICE:-$svc}"
+      exit 0
+    fi
+    if [ "$3" = "{{.State.Status}}" ]; then
+      if [ "${DEPLOY_FLIP_STATUS_SERVICE:-}" = "$(_svc_of_cid "$4")" ]; then
+        cnt=$(( $(cat "$DEPLOY_ROOT/.status-calls-$(_svc_of_cid "$4")" 2>/dev/null || echo 0) + 1 ))
+        echo "$cnt" > "$DEPLOY_ROOT/.status-calls-$(_svc_of_cid "$4")"
+        if [ "$cnt" -ge "${DEPLOY_FLIP_STATUS_AFTER:-2}" ]; then
+          echo "${DEPLOY_FLIP_TO_STATUS:-running}"; exit 0
+        fi
+      fi
+      svc=$(_svc_of_cid "$4"); _svc_status "$svc"; echo ""; exit 0
+    fi
     if [ "$3" = "{{.State.Running}}" ]; then
       if [ -n "$DEPLOY_NEO4J_STATE" ] && [[ "$4" == *-neo4j ]]; then echo "$DEPLOY_NEO4J_STATE"; exit 0; fi
-      if [ -n "$DEPLOY_STOPPED_SERVICE" ] && [[ "$4" == *"-$DEPLOY_STOPPED_SERVICE" ]] && [ ! -f "$DEPLOY_ROOT/.live-$DEPLOY_STOPPED_SERVICE" ]; then
-        echo false
-      else echo true; fi
+      svc=$(_svc_of_cid "$4")
+      [ "$(_svc_status "$svc")" = running ] && echo true || echo false
       exit 0
     fi
     if [ "$3" = "{{.Image}}" ]; then
@@ -105,15 +170,27 @@ PY
       [ "$DEPLOY_FRONTEND_INSPECT_FAIL" != 1 ] || exit 8
       echo "$DEPLOY_FRONTEND_IMAGE"; exit 0
     fi
+    if [ -n "${DEPLOY_UNHEALTHY_START_SERVICE:-}" ] && [[ "$4" == *-"$DEPLOY_UNHEALTHY_START_SERVICE" ]]; then
+      echo "starting"; exit 0
+    fi
     # 新版持续 unhealthy，恢复阶段的第二次后端 up 之后转为 healthy
     if [ -n "$DEPLOY_UNHEALTHY_NEW_RELEASE" ] && [ ! -f "$DEPLOY_ROOT/.rollback_up" ]; then
       echo "unhealthy"; exit 0
     fi
     echo healthy; exit 0
     ;;
+  start)
+    cid="${@: -1}"; svc=$(_svc_of_cid "$cid")
+    echo "start $cid $svc" >> "$LOG"
+    if [ "${DEPLOY_START_FAIL_SERVICE:-}" = "$svc" ] \
+       && { [ "${DEPLOY_START_FAIL_ALWAYS:-0}" = 1 ] || [ ! -f "$DEPLOY_ROOT/.start-fail-hit" ]; }; then
+      : > "$DEPLOY_ROOT/.start-fail-hit"; exit 7
+    fi
+    : > "$DEPLOY_ROOT/.started-$svc"; exit 0 ;;
   volume)
     [ "$2" = create ] && [ "$DEPLOY_VOLUME_FAIL" = 1 ] && exit 8
     [ "$2" = inspect ] && [ "$DEPLOY_VOLUME_MISSING" = 1 ] && exit 8
+    [ "$2" = inspect ] && [ -n "${DEPLOY_MISSING_VOLUME:-}" ] && [ "$3" = "$DEPLOY_MISSING_VOLUME" ] && exit 8
     exit 0 ;;
   run)
     exec /usr/bin/python3 "$DEPLOY_PLUGIN_FIXTURE/driver.py" "$@" ;;
@@ -151,7 +228,7 @@ if [ "$1" = "compose" ]; then
       echo "exec $ALL" >> "$LOG"
       # 与真实的 docker compose exec 一致：容器不存在时直接失败
       exec_service="${ALL#exec -T }"; exec_service="${exec_service%% *}"
-      if [[ " $DEPLOY_ABSENT_SERVICES $DEPLOY_ABSENT_SERVICE " == *" $exec_service "* ]] && [ ! -f "$DEPLOY_ROOT/.live-$exec_service" ]; then
+      if _is_absent_svc "$exec_service" || [ "$(_svc_status "$exec_service")" != "running" ]; then
         echo "service \"$exec_service\" is not running" >&2; exit 1
       fi
       case "$ALL" in
@@ -185,6 +262,10 @@ if [ "$1" = "compose" ]; then
           done ;;
         *"init_platform"*|*"smoke.py"*|*"nginx"*|*"01-create-databases"*) : ;;
         *)
+          # docker compose exec -T 仍读取 stdin；继承管道会耗尽发布脚本的消费者列表。
+          case "$ALL" in
+            *" curl "*|*"node:http"*|*"build_default_infra_checkers"*|*"Neo4jConnectionManager"*|*"MilvusClient"*) cat >/dev/null ;;
+          esac
           # 容器里发出的 HTTP 读取（curl，或 Attu 的 Node 脚本）：按 URL 给出响应，与在哪个容器里发无关
           if [[ "$ALL" == *" curl "* || "$ALL" == *"node:http"* ]]; then
             if [ "$DEPLOY_DEPENDENCY_FAIL" = 1 ]; then printf '{}\n500 0.01\n'; exit 0; fi
@@ -249,14 +330,17 @@ if [ "$1" = "compose" ]; then
       exit 0 ;;
     *" ps "*|*" ps")
       echo "ps $ALL" >> "$LOG"
+      [ "${DEPLOY_FRONTEND_PS_FAIL:-}" = 1 ] && [ "${@: -1}" = "frontend" ] && exit 8
       [ "$DEPLOY_EMPTY_PROJECT" = 1 ] && [ ! -f "$DEPLOY_ROOT/.project-started" ] && exit 0
       case "$ALL" in
         *"-q"*)
-          [ -n "$DEPLOY_ABSENT_SERVICE" ] && [ "${@: -1}" = "$DEPLOY_ABSENT_SERVICE" ] && [ ! -f "$DEPLOY_ROOT/.live-$DEPLOY_ABSENT_SERVICE" ] && exit 0
-          [[ " $DEPLOY_ABSENT_SERVICES " == *" ${@: -1} "* ]] && [ ! -f "$DEPLOY_ROOT/.live-${@: -1}" ] && exit 0
-          # 与真实的 compose ps 一致：不带 --all 时已停止的容器不在列表里（doc 17 的运行身份核对依赖这一点）
-          [ -n "$DEPLOY_STOPPED_SERVICE" ] && [ "${@: -1}" = "$DEPLOY_STOPPED_SERVICE" ] \
-            && [ ! -f "$DEPLOY_ROOT/.live-$DEPLOY_STOPPED_SERVICE" ] && [[ " $ALL " != *" --all "* ]] && exit 0
+          svc="${@: -1}"
+          _is_absent_svc "$svc" && exit 0
+          if [ "${DEPLOY_DUPLICATE_SERVICE:-}" = "$svc" ] && [[ " $ALL " == *" --all "* ]]; then
+            echo "$DEPLOY_CID-$svc"; echo "${DEPLOY_CID}-dup-$svc"; exit 0
+          fi
+          # 与真实的 compose ps 一致：不带 --all 时已停止/暂停的容器不在列表里
+          [ "$(_svc_status "$svc")" = "running" ] || [[ " $ALL " == *" --all "* ]] || exit 0
           case "${@: -1}" in
             metaweave|nl2sql|frontend|postgres|neo4j|milvus|attu) echo "$DEPLOY_CID-${@: -1}" ;;
             *) echo "$DEPLOY_CID" ;;
@@ -342,6 +426,9 @@ PYTHON_STUB = r"""#!/usr/bin/env bash
 # smoke.py 调用可控（FAIL_SMOKE_MODE 注入失败模式）；其余代理真 python3
 # （deploy.sh 的 state_write heredoc 经 stdin 透传）
 echo "python $*" >> "$DEPLOY_LOG"
+if [ -n "${DEPLOY_FAIL_PY_CONTAINS:-}" ] && [[ "$*" == *"$DEPLOY_FAIL_PY_CONTAINS"* ]]; then
+  echo "injected python helper failure" >&2; exit 17
+fi
 case "$*" in
   *smoke.py*)
     if [ -n "$FAIL_SMOKE_MODE" ] && [[ "$*" == *"$FAIL_SMOKE_MODE"* ]]; then
@@ -410,14 +497,29 @@ for line in text.splitlines():
         body.append(line)
         rendered_top[top] = ({"neo4j-plugins": {"external": True, "name": "insightweave-local_neo4j-plugins"}}
                              if top == "volumes" else digest(body))
+import re as _re
+NAMED_VOLUMES = {
+    "postgres": [("pg-data", "/var/lib/postgresql")],
+    "neo4j": [("neo4j-data", "/data"), ("neo4j-logs", "/logs"), ("neo4j-plugins", "/plugins")],
+    "milvus": [("milvus-data", "/var/lib/milvus")],
+    "metaweave": [("metaweave-output", "/app/metaweave/output"), ("metaweave-logs", "/app/metaweave/logs")],
+    "nl2sql": [("nl2sql-workspace", "/app/nl2sql/var/db_deepagent"), ("nl2sql-logs", "/app/nl2sql/logs")],
+}
 def service_render(name, lines):
     data = digest(lines)
     for line in lines:
         stripped = line.strip()
         if stripped.startswith("stop_grace_period:"):
             data["stop_grace_period"] = stripped.split(":", 1)[1].strip()
-    if name == "neo4j":
-        data["volumes"] = [{"type": "volume", "source": "neo4j-plugins", "target": "/plugins"}]
+    binds = []
+    for line in lines:
+        m = _re.search(r"-\s+['\"]?(\./[^:'\"\s]+):([^:'\"\s]+)", line)
+        if m:
+            binds.append({"type": "bind", "source": m.group(1), "target": m.group(2)})
+    data["volumes"] = binds + [
+        {"type": "volume", "source": source, "target": target}
+        for source, target in NAMED_VOLUMES.get(name, [])
+    ]
     return data
 rendered = {"name": "stub", "services": {name: service_render(name, lines) for name, lines in services.items()}}
 for service in rendered["services"].values():
@@ -429,9 +531,9 @@ print(json.dumps(rendered))
 BACKENDS = ("metaweave", "nl2sql")
 APPS = ("metaweave", "nl2sql", "frontend")
 # Doc 16：正式 env 是已生成的 raw 文件；受保护变量（控制令牌、数据源加密密钥）默认与候选一致
-FORMAL_ENV = "DEPLOY_CONTROL_TOKEN=t0k\nSOURCE_CREDENTIAL_KEY=cr3d\nAPP_SETTING=old-value\n"
+FORMAL_ENV = "DEPLOY_CONTROL_TOKEN=t0k\nSOURCE_CREDENTIAL_KEY=cr3d\nAPP_SETTING=old-value\nMILVUS_DATABASE=project_vectors\n"
 CANDIDATE_ENV = (
-    "DEPLOY_CONTROL_TOKEN=t0k\nSOURCE_CREDENTIAL_KEY=cr3d\nAPP_SETTING=candidate-s3cret-value\n"
+    "DEPLOY_CONTROL_TOKEN=t0k\nSOURCE_CREDENTIAL_KEY=cr3d\nAPP_SETTING=candidate-s3cret-value\nMILVUS_DATABASE=project_vectors\n"
 )
 
 PLUGIN_DRIVER = r'''"""仅替换容器文件路径；执行部署脚本传入的真实 shell。"""
@@ -2457,6 +2559,12 @@ class TestDoc17Replacement:
             "--timeout 60 postgres", "--timeout 30 milvus", "--timeout 60 neo4j",
             "metaweave nl2sql attu", "frontend",
         ]
+        reads = [line for line in env.calls().splitlines() if "dependency_read.py read " in line]
+        assert [re.search(r"--database (\w+) --consumer (\w+)", line).groups() for line in reads] == [
+            ("postgres", "metaweave"), ("postgres", "nl2sql"),
+            ("milvus", "metaweave"), ("milvus", "nl2sql"), ("milvus", "attu"),
+            ("neo4j", "metaweave"), ("neo4j", "nl2sql"),
+        ]
 
     def test_every_recreate_batch_is_registered_before_compose_up(self, tmp_path):
         env = Env(tmp_path)
@@ -2507,11 +2615,11 @@ class TestDoc17Replacement:
         assert ups(env) == [] and "/_deploy/enter" not in env.calls()
         assert env.state() == before and not (env.root / "control/maintenance").exists()
 
-    @pytest.mark.parametrize("fault", ["old-image", "absent", "stopped"])
+    @pytest.mark.parametrize("fault", ["old-image", "absent"])
     def test_backend_not_running_the_current_image_is_rejected_before_any_change(
         self, tmp_path, fault
     ):
-        """两个后端都须以 current 清单记录的镜像在运行：否则在创建候选快照、写 deploying 和排空之前停止。"""
+        """运行中的后端镜像与 current 不符，或后端容器缺失时，仍在创建快照、写 deploying 和排空之前停止。"""
         env = Env(tmp_path)
         self._site(env)
         extra = {}
@@ -2523,11 +2631,24 @@ class TestDoc17Replacement:
         result = env.run("release", "R1", extra={**self.FRONTEND_R0, **extra})
         assert result.returncode != 0
         output = result.stdout + result.stderr
-        assert "nl2sql" in output and "rollback R0" in output
+        assert "nl2sql" in output
+        if fault == "old-image":
+            assert "rollback R0" in output
         assert not (env.root / "releases/R1").exists()
         assert "/_deploy/enter" not in env.calls() and ups(env) == []
+        assert not [line for line in env.calls().splitlines() if line.startswith("start ")]
         assert env.state() == before
         assert not (env.root / "control/maintenance").exists()
+
+    def test_stopped_backend_in_exited_state_is_started_and_released(self, tmp_path):
+        """Doc 18.2：exited 的后端不再拒绝普通发布，先启动原容器再按原流程发布。"""
+        env = Env(tmp_path)
+        self._site(env)
+        result = self._keep(env, DEPLOY_STOPPED_SERVICE="nl2sql")
+        assert result.returncode == 0, result.stderr
+        starts = [line for line in env.calls().splitlines() if line.startswith("start ")]
+        assert starts == ["start cid0-nl2sql nl2sql"]
+        assert env.state()["phase"] == "ready" and env.state()["current"] == "R1"
 
     @pytest.mark.parametrize(
         "extra",
@@ -3302,6 +3423,18 @@ class TestCodexFinalReview:
         assert len(attu_requests) == 3 and all(" exec -T attu /usr/local/bin/node -e " in line for line in attu_requests)
         assert not any(" exec -T frontend curl " in line for line in calls)
 
+    def test_attu_baseline_uses_the_target_metaweave_milvus_database(self, tmp_path):
+        env = Env(tmp_path)
+        review = TestDoc171ReviewRound1()
+        command, extra = review._plan_retaining_attu(tmp_path, env, "release", apoc=False)
+        candidate = env.pending / "R1/metaweave.env"
+        candidate.write_text(FORMAL_ENV.replace("project_vectors", "target_vectors"), encoding="utf-8")
+        result = env.run(*command, extra={**extra, "DEPLOY_IMAGE_ID_ATTU": self.MEASURED_ATTU})
+        assert result.returncode == 0, result.stderr
+        (connect,) = [line for line in self.docker_calls(env) if "/milvus/connect" in line]
+        assert '"database": "target_vectors"' in connect
+        assert ups(env) == ["--timeout 45 milvus", "metaweave"]
+
     def test_nl2sql_is_rebuilt_and_checked_in_its_new_container_when_no_source_is_registered(self, tmp_path):
         """第 3 项：新栈只初始化平台结构和目标库，没有登记业务源。空业务数据不是故障：readiness 无从调用，
         原本可保留的 NL2SQL 改为联动重建，重建后在新容器里用已有的只读检查器核对目标库，发布照常成功。"""
@@ -3504,3 +3637,616 @@ class TestCodexFinalReview:
             assert len(readiness) == 2 and readiness[0] < enter < readiness[1] < leave  # 维护前探测，重建后首读
         state = env.state()
         assert (state["phase"], state["current"], state["previous"]) == ("ready", "R1", "R0")
+
+
+# ---------------------------------------------------------------- doc 18.2：发布时自动启动已停止的 Compose 容器
+
+
+def start_cmds(log_text: str) -> list[tuple[str, str]]:
+    out = []
+    for line in log_text.splitlines():
+        if line.startswith("start "):
+            _, cid, svc = line.split()
+            out.append((cid, svc))
+    return out
+
+
+def rebuilt_read_pairs(log_text: str) -> set[tuple[str, str]]:
+    pairs = set()
+    for line in log_text.splitlines():
+        if "dependency_read.py read" in line and "--rebuilt" in line:
+            m = re.search(r"--database (\w+) --consumer (\w+)", line)
+            assert m, line
+            pairs.add((m.group(1), m.group(2)))
+    return pairs
+
+
+def seed_pending(env, value, phase="ready", extra=None):
+    path = env.root / "state/deployment.json"
+    data = json.loads(path.read_text())
+    data["pending_dependency_rebuilds"] = value
+    data.update(extra or {})
+    path.write_text(json.dumps(data))
+    return data
+
+
+def write_state_with_real_function(env, *args, script_text=None):
+    """在锁外测试脚本内执行真实的 state_write 函数（去掉脚本末尾的 main 调用）。"""
+    src = script_text or SCRIPT.read_text(encoding="utf-8")
+    suffix = 'main "$@"\n'
+    assert src.endswith(suffix)
+    script_dir = env.root / "state-write-fixture"
+    script_dir.mkdir(exist_ok=True)
+    shutil.copy2(REPO_ROOT / "deploy/scripts/release_manifest.py", script_dir / "release_manifest.py")
+    script = script_dir / "deploy.sh"
+    script.write_text(src[: -len(suffix)] + '\nstate_write "$@"\n', encoding="utf-8")
+    return subprocess.run(
+        ["bash", str(script), *args],
+        env={**env.base, "DEPLOY_TEST_INTERRUPT": ""},
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+
+
+class TestDoc182AutoStart:
+    FRONTEND_R0 = {"DEPLOY_FRONTEND_IMAGE": "insightweave/frontend:R0"}
+    ALL_SIX = ("postgres", "neo4j", "milvus", "metaweave", "nl2sql", "attu")
+
+    def _env(self, tmp_path, build=()):
+        env = Env(tmp_path)
+        env.set_state("ready", current="R0", previous="P")
+        env.snapshot("R0", digests=True)
+        for svc in BACKENDS:
+            p = env.pending / "R1" / f"{svc}.env"
+            p.write_text(FORMAL_ENV, encoding="utf-8")
+            p.chmod(0o600)
+        reuse = {app: "R0" for app in APPS if app not in build}
+        env.write_candidate(build=build, reuse=reuse)
+        return env
+
+    def _run(self, env, *args, extra=None):
+        merged = {**self.FRONTEND_R0, **(extra or {})}
+        return env.run(*args, extra=merged)
+
+    def test_all_seven_stopped_starts_six_original_then_frontend_without_linkage(self, tmp_path):
+        env = self._env(tmp_path)
+        stopped = "postgres neo4j milvus metaweave nl2sql attu frontend"
+        result = self._run(env, "release", "R1", extra={"DEPLOY_STOPPED_SERVICES": stopped})
+        assert result.returncode == 0, result.stderr
+        calls = env.calls()
+        starts = start_cmds(calls)
+        assert starts == [
+            ("cid0-postgres", "postgres"), ("cid0-neo4j", "neo4j"), ("cid0-milvus", "milvus"),
+            ("cid0-metaweave", "metaweave"), ("cid0-nl2sql", "nl2sql"), ("cid0-attu", "attu"),
+        ], starts
+        # 前端不提前 docker start，由原有发布逻辑最后补起/替换
+        assert "frontend" not in [svc for _, svc in starts]
+        first_up_idx = next(i for i, line in enumerate(calls.splitlines()) if line.startswith("up "))
+        last_start_idx = max(i for i, line in enumerate(calls.splitlines()) if line.startswith("start "))
+        assert last_start_idx < first_up_idx
+        assert ups(env) == ["frontend"], ups(env)  # 只补起前端，不额外联动重建后端
+        state = env.state()
+        assert (state["phase"], state["current"]) == ("ready", "R1")
+        assert "pending_dependency_rebuilds" not in state
+        assert env.formal["metaweave"].read_text(encoding="utf-8") == FORMAL_ENV
+        assert "--mode public" in calls
+
+    def test_only_one_backend_stopped_refreshes_nginx_before_public_smoke_on_zero_replace(self, tmp_path):
+        env = self._env(tmp_path)
+        result = self._run(env, "release", "R1", extra={"DEPLOY_STOPPED_SERVICES": "nl2sql"})
+        assert result.returncode == 0, result.stderr
+        assert start_cmds(env.calls()) == [("cid0-nl2sql", "nl2sql")]
+        assert ups(env) == []
+        calls = env.calls()
+        assert "nginx -t" in calls and "nginx -s reload" in calls
+        assert calls.index("nginx -s reload") < calls.index("--mode public")
+        assert "exec -T nl2sql " in calls and "_deploy/state" in calls  # 启动后仍做后端预检
+        assert env.state()["current"] == "R1" and "pending_dependency_rebuilds" not in env.state()
+
+    def test_only_attu_stopped_starts_attu_without_linkage(self, tmp_path):
+        env = self._env(tmp_path)
+        result = self._run(env, "release", "R1", extra={"DEPLOY_STOPPED_SERVICES": "attu"})
+        assert result.returncode == 0, result.stderr
+        assert start_cmds(env.calls()) == [("cid0-attu", "attu")]
+        assert ups(env) == []
+        assert env.state()["current"] == "R1" and "pending_dependency_rebuilds" not in env.state()
+
+    @pytest.mark.parametrize("db", ["postgres", "neo4j"])
+    def test_only_postgres_or_neo4j_stopped_links_two_backends_and_keeps_attu(self, tmp_path, db):
+        env = self._env(tmp_path)
+        result = self._run(env, "release", "R1", extra={"DEPLOY_STOPPED_SERVICES": db})
+        assert result.returncode == 0, result.stderr
+        assert start_cmds(env.calls()) == [(f"cid0-{db}", db)]
+        assert ups(env) == ["metaweave nl2sql"]
+        pairs = rebuilt_read_pairs(env.calls())
+        assert (db, "metaweave") in pairs and (db, "nl2sql") in pairs
+        assert all(c != "attu" for _, c in pairs)
+        assert env.state()["current"] == "R1" and "pending_dependency_rebuilds" not in env.state()
+
+    def test_only_milvus_stopped_links_backends_and_attu_and_read_failure_blocks_release(self, tmp_path):
+        env = self._env(tmp_path)
+        result = self._run(env, "release", "R1", extra={"DEPLOY_STOPPED_SERVICES": "milvus"})
+        assert result.returncode == 0, result.stderr
+        assert start_cmds(env.calls()) == [("cid0-milvus", "milvus")]
+        assert ups(env) == ["metaweave nl2sql attu"]
+        assert {("milvus", c) for c in ("metaweave", "nl2sql", "attu")} <= rebuilt_read_pairs(env.calls())
+        assert "pending_dependency_rebuilds" not in env.state()
+
+        # 强制依赖读取失败：不登记新版本，联动名单保留在状态中
+        env2 = self._env(tmp_path / "fail")
+        before_formal = {s: env2.formal[s].read_bytes() for s in BACKENDS}
+        result2 = self._run(
+            env2, "release", "R1",
+            extra={"DEPLOY_STOPPED_SERVICES": "milvus", "DEPLOY_DEPENDENCY_FAIL": "1"},
+        )
+        assert result2.returncode != 0
+        state = env2.state()
+        assert state["current"] == "R0" and state["phase"] != "ready"
+        assert state.get("pending_dependency_rebuilds", {}).get("milvus") == ["metaweave", "nl2sql", "attu"]
+        for s in BACKENDS:
+            assert env2.formal[s].read_bytes() == before_formal[s]
+
+    def test_neo4j_milvus_attu_stopped_together_starts_three_and_rebuilds_backends_once(self, tmp_path):
+        env = self._env(tmp_path)
+        result = self._run(
+            env, "release", "R1", extra={"DEPLOY_STOPPED_SERVICES": "neo4j milvus attu"}
+        )
+        assert result.returncode == 0, result.stderr
+        starts = start_cmds(env.calls())
+        assert starts == [
+            ("cid0-neo4j", "neo4j"), ("cid0-milvus", "milvus"), ("cid0-attu", "attu")
+        ]
+        assert ups(env) == ["metaweave nl2sql"]
+        pairs = rebuilt_read_pairs(env.calls())
+        for db in ("neo4j", "milvus"):
+            for consumer in ("metaweave", "nl2sql"):
+                assert (db, consumer) in pairs
+        assert all(c != "attu" for _, c in pairs)  # Attu 原容器启动，不因联动重建
+        assert "pending_dependency_rebuilds" not in env.state()
+
+    def test_only_frontend_stopped_or_all_running_issues_no_start(self, tmp_path):
+        env = self._env(tmp_path / "fe")
+        result = self._run(env, "release", "R1", extra={"DEPLOY_STOPPED_SERVICES": "frontend"})
+        assert result.returncode == 0, result.stderr
+        assert start_cmds(env.calls()) == []
+        assert "frontend" in ups(env)
+
+        env2 = self._env(tmp_path / "all")
+        result2 = self._run(env2, "release", "R1")
+        assert result2.returncode == 0, result2.stderr
+        assert start_cmds(env2.calls()) == [] and ups(env2) == []
+
+    def test_forbidden_compose_change_rejects_before_start(self, tmp_path):
+        env = self._env(tmp_path)
+        target = deploy_copy_changed(tmp_path, "  postgres:\n", "  extra-svc:\n    image: p@1\n  postgres:\n")
+        result = self._run(
+            env, "release", "R1",
+            extra={"COMPOSE_FILE": str(target / "compose.yaml"), "DEPLOY_STOPPED_SERVICES": "postgres"},
+        )
+        assert result.returncode != 0
+        assert start_cmds(env.calls()) == [] and ups(env) == []
+        assert not (env.root / "releases/R1").exists()
+        assert env.state()["current"] == "R0" and env.state()["phase"] == "ready"
+        assert "pending_dependency_rebuilds" not in env.state()
+
+    @pytest.mark.parametrize(
+        "fault",
+        ["missing", "duplicate", "paused", "created", "restarting", "dead", "unknown", "project-label"],
+    )
+    def test_abnormal_six_service_query_rejects_before_any_start(self, tmp_path, fault):
+        env = self._env(tmp_path)
+        extra = {"DEPLOY_STOPPED_SERVICES": "postgres"}
+        if fault == "missing":
+            extra["DEPLOY_ABSENT_SERVICE"] = "postgres"
+        elif fault == "duplicate":
+            extra["DEPLOY_DUPLICATE_SERVICE"] = "postgres"
+        elif fault == "unknown":
+            extra["DEPLOY_STATUS_MAP"] = "postgres=weird-state"
+        elif fault == "project-label":
+            extra["DEPLOY_LABEL_PROJECT"] = "other-project"
+        else:
+            extra["DEPLOY_STATUS_MAP"] = f"postgres={fault}"
+        before = env.state()
+        result = self._run(env, "release", "R1", extra=extra)
+        assert result.returncode != 0, fault
+        output = result.stdout + result.stderr
+        assert "postgres" in output
+        assert start_cmds(env.calls()) == [] and ups(env) == []
+        assert not (env.root / "releases/R1").exists()
+        assert env.state() == before and "pending_dependency_rebuilds" not in env.state()
+
+    def test_image_volume_or_mount_mismatch_on_stopped_rejects_batch_before_start(self, tmp_path):
+        for label, extra in (
+            ("wrong-upstream", {"DEPLOY_WRONG_UPSTREAM": "postgres"}),
+            ("wrong-backend-image", {"DEPLOY_IMAGE_ID_NL2SQL": "sha256:" + "f" * 64}),
+            ("wrong-mount", {"DEPLOY_WRONG_MOUNTS_SERVICE": "postgres"}),
+            ("missing-volume", {"DEPLOY_MISSING_VOLUME": "insightweave-local_pg-data"}),
+        ):
+            env = self._env(tmp_path / label)
+            stopped = "postgres metaweave nl2sql"
+            result = self._run(env, "release", "R1", extra={**extra, "DEPLOY_STOPPED_SERVICES": stopped})
+            assert result.returncode != 0, label
+            assert start_cmds(env.calls()) == [], label
+            assert ups(env) == [] and " volume create " not in env.calls()
+            assert not (env.root / "releases/R1").exists()
+            assert env.state()["current"] == "R0" and "pending_dependency_rebuilds" not in env.state()
+
+    @pytest.mark.parametrize("port", ["18080", "3000", "7474", "7687", "6432"])
+    def test_each_host_port_conflict_including_18080_rejects_before_start(self, tmp_path, port):
+        env = self._env(tmp_path)
+        result = self._run(
+            env, "release", "R1",
+            extra={"DEPLOY_STOPPED_SERVICES": "postgres", "DEPLOY_PORT_CONFLICT_PORT": port},
+        )
+        assert result.returncode != 0
+        assert port in (result.stdout + result.stderr)
+        assert start_cmds(env.calls()) == [] and ups(env) == []
+        assert not (env.root / "releases/R1").exists()
+
+    def test_pending_write_failure_stops_before_first_start_and_keeps_original_state(self, tmp_path):
+        env = self._env(tmp_path)
+        state_file = env.root / "state/deployment.json"
+        before_bytes = state_file.read_bytes()
+        state_dir = env.root / "state"
+        state_dir.chmod(0o555)
+        try:
+            result = self._run(env, "release", "R1", extra={"DEPLOY_STOPPED_SERVICES": "postgres"})
+        finally:
+            state_dir.chmod(0o755)
+        assert result.returncode != 0
+        assert state_file.read_bytes() == before_bytes
+        assert start_cmds(env.calls()) == [] and ups(env) == []
+
+    @pytest.mark.parametrize("mode", ["start-fail", "health-timeout"])
+    def test_second_batch_failure_or_timeout_keeps_pending_and_retry_does_not_restart_running(self, tmp_path, mode):
+        env = self._env(tmp_path)
+        fault_extra = (
+            {"DEPLOY_START_FAIL_SERVICE": "nl2sql"}
+            if mode == "start-fail"
+            else {"DEPLOY_UNHEALTHY_START_SERVICE": "nl2sql"}
+        )
+        # postgres 与 metaweave 初始停止：postgres 数据库启动联动元数据？metaweave 自身也停 -> 不联动 metaweave；
+        # 改用 postgres 停、nl2sql 停、metaweave 运行：postgres 新联动 metaweave。
+        # 再让 postgres 启动后第二批 nl2sql 启动失败/超时：第一批 postgres 已启动并保持运行。
+        # 需要第一批 postgres 停了且第二批 nl2sql 停：metaweave 一直运行 -> postgres 联动 metaweave。
+        result1 = self._run(
+            env, "release", "R1",
+            extra={"DEPLOY_STOPPED_SERVICES": "postgres nl2sql", **fault_extra},
+        )
+        assert result1.returncode != 0
+        starts1 = start_cmds(env.calls())
+        assert ("cid0-postgres", "postgres") in starts1
+        assert ("cid0-nl2sql", "nl2sql") in starts1  # 已尝试启动第二批 nl2sql
+        state = env.state()
+        assert state["current"] == "R0" and state["phase"] == "ready"
+        assert state["pending_dependency_rebuilds"] == {"postgres": ["metaweave"]}
+        assert not (env.root / "releases/R1").exists()
+        assert not (env.root / "control/maintenance").exists()
+        assert env.formal["metaweave"].read_text(encoding="utf-8") == FORMAL_ENV
+        assert "已启动原容器" in (result1.stdout + result1.stderr) or "自动启动" in (result1.stdout + result1.stderr)
+
+        before_calls_len = len(env.calls())
+        result2 = self._run(env, "release", "R1")
+        assert result2.returncode == 0, result2.stderr
+        retry_log = env.calls()[before_calls_len:]
+        starts2 = start_cmds(retry_log)
+        if mode == "start-fail":
+            assert starts2 == [("cid0-nl2sql", "nl2sql")], starts2  # postgres 保持运行不重开
+        else:
+            assert starts2 == [], starts2  # 超时后 nl2sql 也已 start，全部运行不重开
+        assert ("postgres", "metaweave") in rebuilt_read_pairs(retry_log)
+        assert "pending_dependency_rebuilds" not in env.state()
+        assert env.state()["current"] == "R1"
+
+    def test_db_started_then_preflight_fails_and_retry_all_running_completes(self, tmp_path):
+        env = self._env(tmp_path)
+        before_formal = {s: env.formal[s].read_bytes() for s in BACKENDS}
+        r1 = self._run(
+            env, "release", "R1",
+            extra={"DEPLOY_STOPPED_SERVICES": "postgres", "DEPLOY_TARGET_CONFIG_FAIL": "1"},
+        )
+        assert r1.returncode != 0
+        assert start_cmds(env.calls()) == [("cid0-postgres", "postgres")]
+        state = env.state()
+        assert state["phase"] == "ready" and state["current"] == "R0"
+        assert state["pending_dependency_rebuilds"] == {"postgres": ["metaweave", "nl2sql"]}
+        assert not (env.root / "control/maintenance").exists()
+        for s in BACKENDS:
+            assert env.formal[s].read_bytes() == before_formal[s]
+        # 日志在首次启动前已记录联动关系
+        combined1 = r1.stdout + r1.stderr
+        assert "联动" in combined1 and "已启动原容器" in combined1
+
+        r2 = self._run(env, "release", "R1")
+        assert r2.returncode == 0, r2.stderr
+        assert start_cmds(env.calls())[1:] == []  # 重跑没有新的 start
+        assert "metaweave nl2sql" in ups(env)  # 自动补齐替换，不走零替换分支
+        assert "/_deploy/enter" in env.calls()
+        pairs = rebuilt_read_pairs(env.calls())
+        assert ("postgres", "metaweave") in pairs and ("postgres", "nl2sql") in pairs
+        assert "pending_dependency_rebuilds" not in env.state()
+        assert env.state()["current"] == "R1"
+
+    def test_existing_pending_merges_with_new_stopped_db_dedupes_and_clears_on_success(self, tmp_path):
+        env = self._env(tmp_path)
+        seed_pending(env, {"neo4j": ["metaweave"]})
+        result = self._run(
+            env, "release", "R1", extra={"DEPLOY_STOPPED_SERVICES": "postgres"}
+        )
+        assert result.returncode == 0, result.stderr
+        assert ups(env) == ["metaweave nl2sql"]  # metaweave 只替换一次
+        pairs = rebuilt_read_pairs(env.calls())
+        for pair in (("postgres", "metaweave"), ("postgres", "nl2sql"), ("neo4j", "metaweave")):
+            assert pair in pairs
+        assert "pending_dependency_rebuilds" not in env.state()
+        # 合并写入发生在首次 docker start 之前
+        lines = env.calls().splitlines()
+        merge_idx = next(i for i, l in enumerate(lines) if "pending-rebuilds" in l and "--merge" in l)
+        first_start_idx = next(i for i, l in enumerate(lines) if l.startswith("start "))
+        assert merge_idx < first_start_idx
+
+    def test_invalid_pending_field_blocks_release_rollback_and_preserves_state(self, tmp_path):
+        bad_values = [
+            [],
+            "postgres",
+            None,
+            {"postgres": []},
+            {"postgres": ["attu"]},
+            {"unknown-db": ["metaweave"]},
+            {"postgres": ["nl2sql", 5]},
+        ]
+        for idx, bad in enumerate(bad_values):
+            env = self._env(tmp_path / str(idx))
+            seed_pending(env, bad)
+            before = (env.root / "state/deployment.json").read_bytes()
+            for cmd in (("release", "R1"), ("rollback", "R0")):
+                result = self._run(env, *cmd, extra={"DEPLOY_STOPPED_SERVICES": "postgres"})
+                assert result.returncode != 0, (bad, cmd)
+                assert "pending_dependency_rebuilds" in (result.stdout + result.stderr)
+                assert (env.root / "state/deployment.json").read_bytes() == before
+            assert start_cmds(env.calls()) == [] and ups(env) == []
+            assert "/_deploy/enter" not in env.calls()
+            assert not (env.root / "control/maintenance").exists()
+
+    def test_state_write_preserves_list_across_phases_and_clear_pending_only(self, tmp_path):
+        env = self._env(tmp_path)
+        seed_pending(env, {"neo4j": ["nl2sql"]}, extra={"pending_config_release_id": "R1"})
+        assert write_state_with_real_function(env, "deploying", "R0", "P", "op").returncode == 0
+        assert write_state_with_real_function(env, "recovery_required", "R0", "P", "op2").returncode == 0
+        s = env.state()
+        assert s["pending_dependency_rebuilds"] == {"neo4j": ["nl2sql"]}
+        assert s["phase"] == "recovery_required"
+
+        r = write_state_with_real_function(env, "ready", "R0", "P", "op3", "--clear-pending")
+        assert r.returncode == 0, r.stderr
+        s = env.state()
+        assert "pending_config_release_id" not in s and s["phase"] == "ready"
+        assert s["pending_dependency_rebuilds"] == {"neo4j": ["nl2sql"]}
+
+        # 状态格式无效时 state_write 不吞错、不改写原文件
+        state_file = env.root / "state/deployment.json"
+        state_file.write_text("{broken json", encoding="utf-8")
+        before = state_file.read_bytes()
+        assert write_state_with_real_function(env, "deploying", "R0", "P", "x").returncode != 0
+        assert state_file.read_bytes() == before
+
+        env.set_state("ready", current="R0", previous="P")
+        seed_pending(env, {"neo4j": ["nl2sql"]})
+        r = write_state_with_real_function(env, "ready", "R0", "P", "clear", "--clear-rebuilds")
+        assert r.returncode == 0 and "pending_dependency_rebuilds" not in env.state()
+
+    def test_full_recovery_clears_list_but_partial_recovery_keeps_it(self, tmp_path):
+        # 部分恢复：只恢复 metaweave，联动名单里还有 nl2sql -> 恢复到 ready 仍保留整份名单
+        env = self._env(tmp_path / "partial")
+        env.set_state("recovery_required", current="R0", previous="P")
+        env.snapshot("R0", digests=True)
+        seed_pending(env, {"postgres": ["metaweave", "nl2sql"]}, extra={"started_services": ["metaweave"]})
+        result = self._run(env, "rollback", "R0")
+        assert result.returncode == 0, result.stderr
+        s = env.state()
+        assert s["phase"] == "ready" and s["current"] == "R0"
+        assert s["pending_dependency_rebuilds"] == {"postgres": ["metaweave", "nl2sql"]}
+        assert ("postgres", "metaweave") in rebuilt_read_pairs(env.calls())
+        assert ("postgres", "nl2sql") not in rebuilt_read_pairs(env.calls())
+        assert "重跑普通发布" in (result.stdout + result.stderr)
+
+        # 完整恢复：联动名单内两个后端都重建并验证读库成功 -> 恢复成功时清除
+        env2 = self._env(tmp_path / "full")
+        env2.set_state("recovery_required", current="R0", previous="P")
+        env2.snapshot("R0", digests=True)
+        seed_pending(env2, {"postgres": ["metaweave", "nl2sql"]}, extra={"started_services": ["metaweave", "nl2sql"]})
+        result2 = self._run(env2, "rollback", "R0")
+        assert result2.returncode == 0, result2.stderr
+        s2 = env2.state()
+        assert s2["phase"] == "ready" and "pending_dependency_rebuilds" not in s2
+        assert {("postgres", "metaweave"), ("postgres", "nl2sql")} <= rebuilt_read_pairs(env2.calls())
+
+    def test_rollback_with_pending_list_distinguishes_ready_same_version_interrupted_and_previous(self, tmp_path):
+        # ready 无其他待恢复事项：拒绝同版本误报
+        env = self._env(tmp_path / "ready")
+        seed_pending(env, {"neo4j": ["metaweave", "nl2sql"]})
+        before_state = env.state()
+        r = self._run(env, "rollback", "R0")
+        assert r.returncode != 0 and "同版本核验通过" not in r.stdout
+        assert "普通发布" in (r.stdout + r.stderr)
+        assert env.state() == before_state and ups(env) == []
+
+        # previous：名单清空前拒绝，不改动正式配置与版本引用
+        formal_before = {s: env.formal[s].read_bytes() for s in BACKENDS}
+        rp = self._run(env, "rollback", "P")
+        assert rp.returncode != 0
+        assert env.state() == before_state and ups(env) == []
+        for s in BACKENDS:
+            assert env.formal[s].read_bytes() == formal_before[s]
+
+        # ready 但有维护标记（仍有待恢复事项）：允许恢复 current；部分恢复后保留名单
+        env2 = self._env(tmp_path / "marker")
+        seed_pending(env2, {"postgres": ["metaweave", "nl2sql"]})
+        (env2.root / "control/maintenance").touch()
+        rm = self._run(env2, "rollback", "R0")
+        assert rm.returncode == 0, rm.stderr
+        assert env2.state()["phase"] == "ready"
+        # 该路径按三个应用恢复，两个联动后端均完成重建与读库验证后才清除名单
+        assert "pending_dependency_rebuilds" not in env2.state()
+        assert {("postgres", "metaweave"), ("postgres", "nl2sql")} <= rebuilt_read_pairs(env2.calls())
+
+
+    def test_all_running_old_pending_unhealthy_db_checked_before_maintenance_and_keeps_state(self, tmp_path):
+        env = self._env(tmp_path)
+        seed_pending(env, {"neo4j": ["metaweave", "nl2sql"]})
+        r = self._run(
+            env, "release", "R1", extra={"DEPLOY_UNHEALTHY_START_SERVICE": "neo4j"}
+        )
+        assert r.returncode != 0
+        calls = env.calls()
+        health_checks = sum("State.Health" in line and "neo4j" in line for line in calls.splitlines())
+        assert health_checks > 0, "未做任何 neo4j 健康检查就跳过了"
+        assert start_cmds(calls) == [] and ups(env) == []
+        assert "/_deploy/enter" not in calls and not (env.root / "control/maintenance").exists()
+        assert not (env.root / "releases/R1").exists()
+        s = env.state()
+        assert s["phase"] == "ready" and s["current"] == "R0"
+        assert s["pending_dependency_rebuilds"] == {"neo4j": ["metaweave", "nl2sql"]}
+
+        # 健康正对照：进入维护/替换前先确认名单库健康，成功后自动补齐并清除
+        env2 = self._env(tmp_path / "healthy")
+        seed_pending(env2, {"neo4j": ["metaweave", "nl2sql"]})
+        r2 = self._run(env2, "release", "R1")
+        assert r2.returncode == 0, r2.stderr
+        lines2 = env2.calls().splitlines()
+        first_health = next(i for i, l in enumerate(lines2) if "State.Health" in l and "neo4j" in l)
+        first_up = next(i for i, l in enumerate(lines2) if l.startswith("up "))
+        assert first_health < first_up
+        assert "pending_dependency_rebuilds" not in env2.state() and env2.state()["current"] == "R1"
+
+    def test_postgres_turns_running_before_precheck_rejects_without_state_change(self, tmp_path):
+        env = self._env(tmp_path)
+        before = env.state()
+        r = self._run(
+            env, "release", "R1",
+            extra={
+                "DEPLOY_STOPPED_SERVICES": "postgres",
+                "DEPLOY_FLIP_STATUS_SERVICE": "postgres",
+                "DEPLOY_FLIP_STATUS_AFTER": "2",
+                "DEPLOY_FLIP_TO_STATUS": "running",
+            },
+        )
+        assert r.returncode != 0
+        assert start_cmds(env.calls()) == [] and ups(env) == []
+        assert not (env.root / "releases/R1").exists()
+        assert env.state() == before
+
+    def test_postgres_turns_running_just_before_docker_start_is_not_started_or_counted(self, tmp_path):
+        env = self._env(tmp_path)
+        # 第 1 次初查 exited、第 2 次整批预检 exited、第 3 次首启前复核 exited，第 4 次单目标启动前已变 running
+        r = self._run(
+            env, "release", "R1",
+            extra={
+                "DEPLOY_STOPPED_SERVICES": "postgres",
+                "DEPLOY_FLIP_STATUS_SERVICE": "postgres",
+                "DEPLOY_FLIP_STATUS_AFTER": "4",
+                "DEPLOY_FLIP_TO_STATUS": "running",
+            },
+        )
+        assert r.returncode != 0
+        assert start_cmds(env.calls()) == [], start_cmds(env.calls())
+        assert ups(env) == [] and not (env.root / "releases/R1").exists()
+        s = env.state()
+        assert s["phase"] == "ready" and s["current"] == "R0"
+        # 按 §3.2 先记名单再启动：名单已写入并保留，但外部启动不算本次启动结果
+        assert s["pending_dependency_rebuilds"] == {"postgres": ["metaweave", "nl2sql"]}
+
+    def test_frontend_ps_failure_does_not_silently_skip_reload(self, tmp_path):
+        env = self._env(tmp_path)
+        r = self._run(
+            env, "release", "R1",
+            extra={"DEPLOY_STOPPED_SERVICES": "metaweave", "DEPLOY_FRONTEND_PS_FAIL": "1"},
+        )
+        assert r.returncode != 0
+        assert "nginx -s reload" not in env.calls()
+        assert not (env.root / "releases/R1").exists()
+        s = env.state()
+        assert s["phase"] == "ready" and s["current"] == "R0"
+        assert not (env.root / "control/maintenance").exists()
+
+    @pytest.mark.parametrize("links", [{"milvus": ["attu"]}, {"neo4j": ["metaweave", "nl2sql"]}])
+    def test_rollback_with_pending_config_and_links_restores_only_config_without_false_same_version(self, tmp_path, links):
+        env = self._env(tmp_path)
+        old_text = FORMAL_ENV.replace("APP_SETTING=old-value", "APP_SETTING=restored-backup")
+        for app in BACKENDS:
+            env._private_env(env.pending / "R1" / "previous" / f"{app}.env", old_text)
+        seed_pending(env, links, extra={"pending_config_release_id": "R1"})
+        formal_now = {s: env.formal[s].read_bytes() for s in BACKENDS}
+        assert all(v.decode() != old_text for v in formal_now.values())
+
+        r = self._run(env, "rollback", "R0")
+        assert r.returncode == 0, r.stderr
+        out = r.stdout + r.stderr
+        assert "同版本核验通过" not in out
+        assert "仅恢复" in out and "重跑普通发布" in out
+        s = env.state()
+        assert s["phase"] == "ready" and s["current"] == "R0"
+        assert "pending_config_release_id" not in s
+        assert s["pending_dependency_rebuilds"] == links
+        for app in BACKENDS:
+            assert env.formal[app].read_text(encoding="utf-8") == old_text
+        assert ups(env) == []
+
+
+    @pytest.mark.parametrize(
+        "stopped,unhealthy,expected_starts",
+        [
+            ("nl2sql", "postgres", []),  # 第二批有启动但第一批无需启动：也必须先等三个库健康
+            ("attu", "milvus", []),
+            ("postgres", "attu", [("cid0-postgres", "postgres")]),  # 仅第一批启动后也必须等第二组健康
+        ],
+    )
+    def test_group_health_checked_between_batches_even_when_group_already_running(self, tmp_path, stopped, unhealthy, expected_starts):
+        env = self._env(tmp_path)
+        r = self._run(
+            env, "release", "R1",
+            extra={"DEPLOY_STOPPED_SERVICES": stopped, "DEPLOY_UNHEALTHY_START_SERVICE": unhealthy},
+        )
+        assert r.returncode != 0, (stopped, unhealthy, r.stdout, r.stderr)
+        calls = env.calls()
+        assert start_cmds(calls) == expected_starts
+        assert ups(env) == []
+        assert sum("State.Health" in l and unhealthy in l for l in calls.splitlines()) > 0
+        assert not (env.root / "releases/R1").exists()
+        assert not (env.root / "control/maintenance").exists()
+        s = env.state()
+        assert s["current"] == "R0" and s["phase"] == "ready"
+
+    @pytest.mark.parametrize("stopped", ["nl2sql", "attu", "postgres"])
+    def test_group_health_positive_controls_pass_and_publish(self, tmp_path, stopped):
+        env = self._env(tmp_path)
+        r = self._run(env, "release", "R1", extra={"DEPLOY_STOPPED_SERVICES": stopped})
+        assert r.returncode == 0, r.stderr
+        expected_svc = stopped
+        assert (f"cid0-{expected_svc}", expected_svc) in start_cmds(env.calls())
+        assert sum("State.Health" in l and "postgres" in l for l in env.calls().splitlines()) > 0
+        assert sum("State.Health" in l and "attu" in l for l in env.calls().splitlines()) > 0
+        assert env.state()["current"] == "R1"
+
+    @pytest.mark.parametrize(
+        "pattern",
+        [
+            'for k,v in d.items() for c in v',          # validate_rebuilt_reads 的依赖对展开
+            'print(k + " " + ",".join(v))',               # 合并联动名单到 replace 的转换
+            'print(k + "=" + v)',                        # 解析自动启动返回的健康时点
+            'json.loads(sys.argv[1]).keys()',             # 健康名单库名提取
+            '"%s|%s|%s"',                               # 初查容器状态行解析
+            'chr(9)',                                    # 解析 Compose diff 为替换项
+        ],
+    )
+    def test_python_helper_or_process_substitution_failure_never_silently_continues(self, tmp_path, pattern):
+        env = self._env(tmp_path)
+        seed_pending(env, {"milvus": ["attu"]})
+        r = self._run(
+            env, "release", "R1", extra={"DEPLOY_FAIL_PY_CONTAINS": pattern}
+        )
+        assert r.returncode != 0, f"{pattern} 失败后仍返回成功"
+        s = env.state()
+        assert s.get("current") != "R1", f"{pattern} 失败后仍登记新版本: {s}"
+        assert s.get("pending_dependency_rebuilds") == {"milvus": ["attu"]}
+        assert "injected python helper failure" in (r.stdout + r.stderr), f"模式未真实命中注入点: {pattern}"
+        assert "发布完成" not in r.stdout and "发布完成（无容器替换）" not in r.stdout

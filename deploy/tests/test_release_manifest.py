@@ -102,13 +102,37 @@ def interpolate():
 if a[:2]==['image','inspect']:
  print(d['images'][a[-1]])
 elif a[0]=='inspect':
- if a[2]=='{{range .Mounts}}{{.Type}}|{{.Name}}|{{.Destination}};{{end}}': print(d.get('mounts',''))
- elif a[2]=='{{.State.Running}}': print('false' if a[-1] in d.get('stopped',[]) else 'true')
+ if a[2]=='{{range .Mounts}}{{.Type}}|{{.Name}}|{{.Destination}};{{end}}':
+  print(d.get('mounts_by_cid',{}).get(a[-1], d.get('mounts','')))
+ elif a[2]=='{{.State.Running}}':
+  cid=a[-1]; st=d.get('statuses',{}).get(cid, 'exited' if cid in d.get('stopped',[]) else 'running')
+  print('true' if st=='running' else 'false')
+ elif a[2]=='{{.State.Status}}':
+  cid=a[-1]; print(d.get('statuses',{}).get(cid, 'exited' if cid in d.get('stopped',[]) else 'running'))
+ elif a[2]=='{{json .Config.Labels}}':
+  cid=a[-1]; svc=next((s for s in ('postgres','neo4j','milvus','attu','metaweave','nl2sql','frontend') if cid.endswith('-'+s)), cid)
+  labels=d.get('labels',{}).get(cid, {'com.docker.compose.project':d.get('project','test-project'),'com.docker.compose.service':svc})
+  print(json.dumps(labels))
  else: print(d['containers'][a[-1]])
+elif a[:2]==['volume','inspect']:
+ if a[-1] in d.get('missing_volumes',[]): sys.exit(3)
+ print(a[-1])
+elif a[0]=='start':
+ cid=a[-1]
+ if cid in d.get('start_fail',[]): sys.exit(7)
+ d['stopped']=[c for c in d.get('stopped',[]) if c!=cid]
+ open(os.environ['DOCKER_STATE'],'w').write(json.dumps(d))
+ print(cid)
 elif a[0]=='compose' and 'ps' in a:
  interpolate()
  # 与真实的 compose ps 一致：不带 --all 时只列出运行中的容器
- print('' if a[-1] in d.get('absent',[]) or ('cid-'+a[-1]) in d.get('stopped',[]) and '--all' not in a else 'cid-'+a[-1])
+ svc=a[-1]; cid='cid-'+svc
+ if svc in d.get('absent',[]): print('')
+ elif cid in d.get('duplicate',[]) and '--all' in a: print(cid); print(cid+'-dup')
+ elif svc in d.get('stopped_services',[]) or cid in d.get('stopped',[]):
+  if '--all' in a: print(cid)
+  else: print('')
+ else: print(d.get('cid_map',{}).get(svc, cid))
 elif a[0]=='compose' and 'config' in a:
  # 规范化渲染的替身：按 Compose 文件所在目录的名字取测试预置的渲染结果，没有则失败
  configs=d.get('compose_config')
@@ -2105,3 +2129,210 @@ class TestComposeDiffWithRealCompose:
         rendered = json.dumps(module.compose_config(current / "compose.yaml", env_file, "insightweave-local"))
         assert "must-not-render" not in rendered
         assert rendered.count('"image"') == 7 and "${POSTGRES_IMAGE}" in rendered
+
+
+# ---------------------------------------------------------------- doc 18.2：自动启动已停止容器与依赖联动名单
+
+
+def load_module(name):
+    spec = importlib.util.spec_from_file_location(name, SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_validate_pending_rebuilds_accepts_missing_empty_and_canonicalizes():
+    m = load_module("rm_deps_validate")
+    assert m.validate_pending_rebuilds({}) == {}
+    assert m.validate_pending_rebuilds({"pending_dependency_rebuilds": {}}) == {}
+    result = m.validate_pending_rebuilds(
+        {"pending_dependency_rebuilds": {"milvus": ["attu", "metaweave", "attu"], "postgres": ["nl2sql"]}}
+    )
+    assert result == {"postgres": ["nl2sql"], "milvus": ["metaweave", "attu"]}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        [],
+        "postgres",
+        1,
+        {"unknown": ["metaweave"]},
+        {"attu": ["attu"]},
+        {"postgres": []},
+        {"postgres": None},
+        {"postgres": "metaweave"},
+        {"postgres": ["attu"]},  # Attu 不直接依赖 PostgreSQL
+        {"neo4j": ["frontend"]},
+        {"milvus": [1]},
+        {"milvus": ["attu", "bogus"]},
+    ],
+)
+def test_validate_pending_rebuilds_rejects_invalid_shapes(value):
+    m = load_module("rm_deps_invalid")
+    with pytest.raises(ValueError, match="pending_dependency_rebuilds"):
+        m.validate_pending_rebuilds({"pending_dependency_rebuilds": value})
+
+
+def test_pending_rebuilds_cli_merges_preserves_and_never_swallows_bad_state(tmp_path):
+    state = tmp_path / "deployment.json"
+    base = {"phase": "ready", "current": "R0", "previous": None, "pending_config_release_id": "R0", "keep_me": 7}
+    state.write_text(json.dumps(base))
+
+    def call(*args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "pending-rebuilds", "--state", str(state), *args],
+            capture_output=True, text=True, check=False, timeout=10,
+        )
+
+    r = call()
+    assert r.returncode == 0 and json.loads(r.stdout) == {}
+    r = call("--merge", json.dumps({"postgres": ["nl2sql", "metaweave"]}))
+    assert r.returncode == 0, r.stderr
+    data = json.loads(state.read_text())
+    assert data["pending_dependency_rebuilds"] == {"postgres": ["metaweave", "nl2sql"]}
+    assert data["pending_config_release_id"] == "R0" and data["keep_me"] == 7
+
+    r = call("--merge", json.dumps({"postgres": ["metaweave"]}))
+    assert r.returncode == 0 and json.loads(state.read_text())["pending_dependency_rebuilds"] == {"postgres": ["metaweave", "nl2sql"]}
+
+    before = state.read_bytes()
+    r = call("--merge", json.dumps({"neo4j": ["attu"]}))
+    assert r.returncode != 0 and state.read_bytes() == before
+
+    bad = dict(base, pending_dependency_rebuilds={"postgres": ["wrong-consumer"]})
+    state.write_text(json.dumps(bad))
+    before = state.read_bytes()
+    assert call().returncode != 0
+    assert call("--merge", "{}").returncode != 0
+    assert state.read_bytes() == before
+
+    state.write_text("{not json")
+    before = state.read_bytes()
+    assert call().returncode != 0 and state.read_bytes() == before
+
+
+def autostart_args(release, *extra):
+    return (
+        "--snapshot", release["target"],
+        "--env-file", release["env_file"],
+        "--project", "test-project",
+        *extra,
+    )
+
+
+def prepare_autostart_snapshot(release, stopped=("postgres",), extra_state=None):
+    release["build"]()
+    assert release["snapshot"]().returncode == 0
+    render = json.loads(json.dumps(RENDER))
+    render["volumes"] = {**render.get("volumes", {})}
+    mounts_by_cid = {}
+    for svc, spec in render["services"].items():
+        parts = []
+        for vol in spec.get("volumes") or []:
+            if vol.get("type") == "volume":
+                source = vol["source"]
+                actual = f"test-project_{source}"
+                top_entry = render["volumes"].get(source)
+                if isinstance(top_entry, dict) and top_entry.get("name"):
+                    actual = top_entry["name"]
+                parts.append(f"volume|{actual}|{vol['target']};")
+                render["volumes"].setdefault(source, {})
+        mounts_by_cid[f"cid-{svc}"] = "".join(parts)
+    state = json.loads(release["state"].read_text())
+    state["compose_config"] = {release["source"].name: render, "R1": render, release["target"].name: render}
+    state["stopped"] = [f"cid-{s}" for s in stopped]
+    state["mounts_by_cid"] = mounts_by_cid
+    state.update(extra_state or {})
+    release["state"].write_text(json.dumps(state))
+    return state
+
+
+def test_dependency_containers_strict_status_labels_and_uniqueness(release):
+    prepare_autostart_snapshot(release, stopped=("postgres", "nl2sql"))
+    r = release["run"]("dependency-containers", *autostart_args(release))
+    assert r.returncode == 0, r.stderr
+    states = json.loads(r.stdout)
+    assert states["postgres"]["status"] == "exited" and states["postgres"]["id"] == "cid-postgres"
+    assert states["nl2sql"]["status"] == "exited"
+    assert states["metaweave"]["status"] == "running"
+
+    for extra_state, expected in (
+        ({"statuses": {"cid-postgres": "paused"}}, "paused"),
+        ({"statuses": {"cid-postgres": "dead"}}, "dead"),
+        ({"absent": ["postgres"]}, "postgres"),
+        ({"duplicate": ["postgres"]}, "postgres"),
+        ({"labels": {"cid-postgres": {"com.docker.compose.project": "other", "com.docker.compose.service": "postgres"}}}, "postgres"),
+    ):
+        prepare_autostart_snapshot(release, stopped=("postgres",), extra_state=extra_state)
+        r = release["run"]("dependency-containers", *autostart_args(release))
+        assert r.returncode != 0, extra_state
+        assert expected in r.stderr, (expected, r.stderr)
+
+
+def test_precheck_autostart_checks_stopped_container_images_volumes_and_volume_existence(release):
+    def fresh_states():
+        r = release["run"]("dependency-containers", *autostart_args(release))
+        assert r.returncode == 0, r.stderr
+        return r.stdout
+
+    prepare_autostart_snapshot(release, stopped=("postgres", "metaweave"))
+    states_json = fresh_states()
+    r = release["run"]("precheck-autostart", *autostart_args(release, "--expected-states", states_json))
+    assert r.returncode == 0, r.stderr
+
+    # 停止的后端镜像 ID 与 current 不符：整批拒绝，不启动任何容器
+    state = json.loads(release["state"].read_text())
+    state["containers"]["cid-metaweave"] = "sha256:" + "0" * 64
+    release["state"].write_text(json.dumps(state))
+    r = release["run"]("precheck-autostart", *autostart_args(release, "--expected-states", states_json))
+    assert r.returncode != 0 and "metaweave" in r.stderr
+
+    # 停止的数据库持久卷挂载点/卷名不符
+    prepare_autostart_snapshot(release, stopped=("postgres",))
+    states_json = fresh_states()
+    state = json.loads(release["state"].read_text())
+    state["mounts_by_cid"]["cid-postgres"] = "volume|wrong_pg|/var/lib/postgresql;"
+    release["state"].write_text(json.dumps(state))
+    r = release["run"]("precheck-autostart", *autostart_args(release, "--expected-states", states_json))
+    assert r.returncode != 0 and "postgres" in r.stderr
+
+    # 卷不存在（volume inspect 失败）
+    prepare_autostart_snapshot(release, stopped=("postgres",))
+    states_json = fresh_states()
+    state = json.loads(release["state"].read_text())
+    state["missing_volumes"] = ["test-project_pg-data"]
+    release["state"].write_text(json.dumps(state))
+    r = release["run"]("precheck-autostart", *autostart_args(release, "--expected-states", states_json))
+    assert r.returncode != 0 and "pg-data" in r.stderr
+
+    # 初查 exited 的容器在预检时已变 running（ID 不变）也拒绝
+    prepare_autostart_snapshot(release, stopped=("postgres",))
+    states_json = fresh_states()
+    state = json.loads(release["state"].read_text())
+    state["statuses"] = {"cid-postgres": "running"}
+    release["state"].write_text(json.dumps(state))
+    r = release["run"]("precheck-autostart", *autostart_args(release, "--expected-states", states_json))
+    assert r.returncode != 0 and "postgres" in r.stderr
+
+    # 容器 ID 变化（状态仍 exited）也拒绝
+    prepare_autostart_snapshot(release, stopped=("postgres",))
+    states_json = fresh_states()
+    state = json.loads(release["state"].read_text())
+    state["cid_map"] = {"postgres": "cid-x-postgres"}
+    state["containers"]["cid-x-postgres"] = state["containers"]["cid-postgres"]
+    state["mounts_by_cid"]["cid-x-postgres"] = state["mounts_by_cid"]["cid-postgres"]
+    release["state"].write_text(json.dumps(state))
+    r = release["run"]("precheck-autostart", *autostart_args(release, "--expected-states", states_json))
+    assert r.returncode != 0 and "postgres" in r.stderr
+
+    calls = [json.loads(line) for line in (release["tmp"] / "calls.jsonl").read_text().splitlines()]
+    assert not any(c and c[0] == "start" for c in calls), "预检不得启动容器"
+    assert not any(len(c) >= 2 and c[0] == "volume" and c[1] == "create" for c in calls), "预检不得创建卷"
+
+
+def test_preflight_and_verify_running_remain_strict_on_stopped_backends(release):
+    args = preflight(release, stopped=["cid-nl2sql"])
+    assert release["run"]("preflight", *args).returncode != 0
+    assert release["run"]("verify-running", *args, "--backends-only").returncode != 0

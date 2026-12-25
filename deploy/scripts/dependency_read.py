@@ -85,7 +85,10 @@ def request(
     if not url.startswith("http://"):
         url = CLIENTS[via][1] + url  # 相对路径是 via 这个服务自己的入口
     command = http_command(args, via, method, url, headers or {}, body)
-    result = subprocess.run(command, capture_output=True, text=True, timeout=args.timeout + 20, check=False)
+    # compose exec -T 仍会读 stdin。发布脚本有自己的消费者列表要从这个输入继续读取。
+    result = subprocess.run(
+        command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=args.timeout + 20, check=False
+    )
     response_body, _, tail = result.stdout.strip().rpartition("\n")
     parts = tail.split()
     code = int(parts[0]) if parts and parts[0].isdigit() else 0
@@ -171,7 +174,7 @@ def metaweave_read(args) -> dict:
         "exec", "-T", "metaweave", "python", "-c", METAWEAVE_READERS[args.database]
     ]
     result = subprocess.run(
-        command, capture_output=True, text=True, timeout=args.timeout + 20, check=False
+        command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=args.timeout + 20, check=False
     )
     if result.returncode:
         raise ValueError(f"MetaWeave 容器内 {args.database} 客户端读取失败")
@@ -213,7 +216,9 @@ def container_read(args, service: str, database: str) -> dict:
     """在重建后的新容器里，用镜像内已有的只读检查器读取目标数据库。"""
     started = time.monotonic()
     command = compose_arguments(args) + ["exec", "-T", service, "python", "-c", CHECKER.format(database=database)]
-    result = subprocess.run(command, capture_output=True, text=True, timeout=args.timeout + 20, check=False)
+    result = subprocess.run(
+        command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=args.timeout + 20, check=False
+    )
     if result.returncode:
         raise ValueError(f"{service} 新容器内读取 {database} 未通过")
     return {"exec": True, "database": database, "seconds": time.monotonic() - started}
@@ -305,10 +310,12 @@ def prepare_attu(args) -> str:
 
     空列表证明不了旧连接还在读目标库，调用方据此把 Attu 并入本次联动；非空列表在重建前后一致才是读取证据。
     """
+    if not args.milvus_database.strip():
+        raise ValueError("prepare-attu 需要 MetaWeave 有效配置中的 MILVUS_DATABASE")
     connected = request(
         args, "/api/v1/milvus/connect", via="attu", method="POST",
         headers={"Content-Type": "application/json"},
-        body='{"address":"milvus:19530","username":"","password":"","database":"metaweave"}',
+        body=json.dumps({"address": "milvus:19530", "username": "", "password": "", "database": args.milvus_database}),
     )
     data = connected["payload"].get("data") if isinstance(connected["payload"], dict) else None
     client_id = (data or {}).get("clientId")
@@ -337,6 +344,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=float, default=60)
     parser.add_argument("--healthy-after", default="")
     parser.add_argument("--baseline", default="")
+    parser.add_argument("--milvus-database", default="", help="采集 Attu 基线时使用的 MetaWeave 有效 Milvus 库名")
     parser.add_argument(
         "--rebuilt", action="store_true",
         help="消费者在本次切换中已重建：NL2SQL 改在它的新容器里用已有的只读检查器核对目标库，Attu 接受正常的空集合列表",
